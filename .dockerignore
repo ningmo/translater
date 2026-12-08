@@ -1,0 +1,15 @@
+.venv
+.git
+.idea
+.vscode
+.e2e
+.claude
+dist
+docs
+examples
+frontend
+backend/data
+backend/.pytest_cache
+**/__pycache__
+**/*.egg-info
+**/.pytest_cache

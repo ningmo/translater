@@ -1,0 +1,48 @@
+name: demo_product_search
+version: 1.0.0
+type: crawler
+entry: main:DemoProductSearch
+description: 演示任务：从 mock 商品接口按类目/价格/关键词抓取
+platforms: [linux, windows]
+
+params:
+  - name: api_base
+    type: string
+    required: true
+    default: http://127.0.0.1:8899
+    help: mock 站点地址
+
+  - name: keyword
+    type: string
+    required: false
+    default: ""
+
+  - name: category
+    type: enum
+    multiple: true
+    options:
+      - {value: electronics, label: 数码}
+      - {value: books, label: 图书}
+      - {value: apparel, label: 服饰}
+      - {value: food, label: 食品}
+      - {value: toys, label: 玩具}
+    splittable: true
+    split: {mode: enum_union}
+
+  - name: price
+    type: range_number
+    splittable: true
+    split: {mode: bisect, min: 0, max: 200}
+
+  - name: page_delay
+    type: float
+    default: 0.02
+    help: 每页之间的等待秒数（演示限速/断点续跑用）
+
+limits:
+  max_results_per_query: 10000
+  rate_limit_per_sec: 20
+
+output:
+  primary_key: [item_id]
+  schema: auto

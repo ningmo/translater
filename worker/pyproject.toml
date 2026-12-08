@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "collector-worker"
+version = "0.1.0"
+description = "采集平台执行节点：领取分片、在子进程中执行任务代码、上报进度与断点"
+requires-python = ">=3.10"
+dependencies = [
+  "requests>=2.31",
+  "SQLAlchemy>=2.0",
+  "pymysql>=1.1",
+  "psycopg[binary]>=3.2",
+  "pymongo>=4.0",
+]
+
+[project.scripts]
+collector-worker = "collector_worker.runner:main"
+
+[tool.setuptools.packages.find]
+include = ["collector_worker*"]

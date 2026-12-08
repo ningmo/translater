@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "collector-core"
+version = "0.1.0"
+description = "采集平台共享核心：schema 推断、数据源连接与多数据库写入 Sink"
+requires-python = ">=3.10"
+dependencies = ["SQLAlchemy>=2.0", "requests>=2.31"]
+
+[tool.setuptools.packages.find]
+include = ["collector_core*"]

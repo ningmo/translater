@@ -1,0 +1,14 @@
+name: demo_clean_products
+version: 1.0.0
+type: transform
+entry: main:CleanProducts
+description: 演示转换任务：清洗商品数据并计算含税价
+params:
+  - name: force_fail
+    type: bool
+    default: false
+    help: 仅用于演示工作流失败与节点重跑
+
+output:
+  primary_key: [item_id]
+  schema: auto

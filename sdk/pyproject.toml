@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "collector-sdk"
+version = "0.1.0"
+description = "多任务数据采集平台的任务代码 SDK（Crawler / Transform / Context）"
+requires-python = ">=3.10"
+dependencies = [
+  "PyYAML>=6.0",
+  "requests>=2.31",
+]
+
+[project.scripts]
+collector = "collector_sdk.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["collector_sdk*"]

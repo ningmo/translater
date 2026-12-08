@@ -1,0 +1,99 @@
+<template>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">采</div>
+        <div>
+          <div class="brand-title">采集平台</div>
+          <div class="brand-sub">Collector</div>
+        </div>
+      </div>
+      <nav class="nav">
+        <router-link
+          v-for="item in items"
+          :key="item.path"
+          :to="item.path"
+          class="nav-item"
+          active-class="active"
+        >
+          <el-icon><component :is="item.icon" /></el-icon>
+          <span>{{ item.label }}</span>
+        </router-link>
+      </nav>
+      <div class="sidebar-foot">v0.1 · 阶段 2 / 3</div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="page-title">{{ route.meta.title }}</div>
+        <div class="topbar-right">
+          <el-tag v-if="onlineWorkers > 0" type="success" effect="plain">
+            {{ onlineWorkers }} 个 Worker 在线
+          </el-tag>
+          <el-tag v-else type="danger" effect="plain">无 Worker 在线</el-tag>
+          <el-button link @click="setToken">
+            <el-icon><Key /></el-icon>
+            <span style="margin-left: 4px">{{ hasToken ? '已设置令牌' : '令牌' }}</span>
+          </el-button>
+        </div>
+      </header>
+      <section class="content">
+        <router-view />
+      </section>
+    </main>
+  </div>
+</template>
+
+<script setup>
+import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { useRoute } from 'vue-router'
+import { Bell, Coin, Connection, Cpu, Files, FolderOpened, Key, List, Share, Timer } from '@element-plus/icons-vue'
+import { api } from '../api'
+
+const route = useRoute()
+const onlineWorkers = ref(0)
+const hasToken = ref(Boolean(localStorage.getItem('collector_token')))
+
+async function setToken() {
+  const { value } = await ElMessageBox.prompt('设置平台访问令牌（留空表示清除）', '访问令牌', {
+    inputValue: localStorage.getItem('collector_token') || '',
+    inputPlaceholder: 'COLLECTOR_AUTH_TOKEN',
+    confirmButtonText: '保存',
+    cancelButtonText: '取消',
+  })
+  if (value) localStorage.setItem('collector_token', value)
+  else localStorage.removeItem('collector_token')
+  hasToken.value = Boolean(value)
+  ElMessage.success('已保存，正在刷新')
+  setTimeout(() => location.reload(), 400)
+}
+
+const items = [
+  { path: '/tasks', label: '任务', icon: List },
+  { path: '/batches', label: '批次记录', icon: Coin },
+  { path: '/workflows', label: '工作流', icon: Share },
+  { path: '/schedules', label: '定时调度', icon: Timer },
+  { path: '/notifications', label: '告警', icon: Bell },
+  { path: '/packages', label: '任务包', icon: Files },
+  { path: '/datasources', label: '数据源', icon: Connection },
+  { path: '/groups', label: '分组', icon: FolderOpened },
+  { path: '/workers', label: 'Worker', icon: Cpu },
+]
+
+let timer = null
+async function refreshWorkers() {
+  try {
+    const workers = await api.workers.list()
+    onlineWorkers.value = workers.filter((w) => w.online).length
+  } catch {
+    onlineWorkers.value = 0
+  }
+}
+
+onMounted(() => {
+  refreshWorkers()
+  timer = setInterval(refreshWorkers, 10000)
+})
+onBeforeUnmount(() => clearInterval(timer))
+</script>

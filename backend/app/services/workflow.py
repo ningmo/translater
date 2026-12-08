@@ -1,0 +1,392 @@
+"""工作流编排：DAG 校验、节点派发、批次终态推进与失败节点重跑。
+
+数据传递采用「表传递」：上游批次写入目标表，下游 transform 任务按
+上游 `_batch_id` 读取记录作为输入。
+"""
+
+from __future__ import annotations
+
+import copy
+import logging
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from ..models import Batch, Task, Workflow, WorkflowRun, utcnow
+from ..storage import Storage
+from .execution import create_batch
+from .splitting import split_batch_task
+
+logger = logging.getLogger(__name__)
+
+TERMINAL_BATCH = {"success", "partial", "failed", "cancelled"}
+TERMINAL_NODE = {"success", "partial", "failed", "cancelled", "blocked"}
+_BATCH_TO_NODE = {
+    "success": "success",
+    "partial": "partial",
+    "failed": "failed",
+    "cancelled": "cancelled",
+}
+
+
+class WorkflowError(ValueError):
+    pass
+
+
+# --------------------------------------------------------------------------- DAG
+
+
+def dag_nodes(dag: dict[str, Any] | None) -> list[dict[str, Any]]:
+    return list((dag or {}).get("nodes") or [])
+
+
+def _node_map(dag: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    return {node["id"]: node for node in dag_nodes(dag)}
+
+
+def validate_dag(db: Session, dag: dict[str, Any] | None) -> list[str]:
+    nodes = dag_nodes(dag)
+    errors: list[str] = []
+    if not nodes:
+        return ["工作流至少需要一个节点"]
+
+    ids: list[str] = []
+    for node in nodes:
+        node_id = node.get("id")
+        if not isinstance(node_id, str) or not node_id:
+            errors.append("节点 id 不能为空")
+            continue
+        if node_id in ids:
+            errors.append(f"节点 id 重复：{node_id}")
+        ids.append(node_id)
+
+    task_ids = [node.get("task_id") for node in nodes if isinstance(node.get("task_id"), int)]
+    stmt = select(Task).where(Task.id.in_(task_ids)) if task_ids else select(Task).where(Task.id == -1)
+    tasks = {task.id: task for task in db.scalars(stmt).all()}
+
+    known = set(ids)
+    for node in nodes:
+        node_id = node.get("id") or "?"
+        task_id = node.get("task_id")
+        if not isinstance(task_id, int):
+            errors.append(f"节点 {node_id} 缺少 task_id")
+            continue
+        task = tasks.get(task_id)
+        if task is None:
+            errors.append(f"节点 {node_id} 引用的任务 {task_id} 不存在")
+            continue
+        if not task.enabled:
+            errors.append(f"节点 {node_id} 引用的任务已停用")
+        if task.data_source_id is None:
+            errors.append(f"节点 {node_id} 引用的任务未配置数据源")
+        for dep in node.get("depends_on") or []:
+            if dep == node_id:
+                errors.append(f"节点 {node_id} 不能依赖自己")
+            elif dep not in known:
+                errors.append(f"节点 {node_id} 依赖了不存在的节点 {dep}")
+
+    # 环检测
+    if not errors:
+        order = _topo_order(nodes)
+        if len(order) != len(nodes):
+            errors.append("工作流存在循环依赖")
+
+    # transform 节点必须有且仅有一个上游（作为数据输入）
+    for node in nodes:
+        task = tasks.get(node.get("task_id")) if isinstance(node.get("task_id"), int) else None
+        if task is None or task.package is None:
+            continue
+        deps = node.get("depends_on") or []
+        if task.package.type == "transform":
+            if len(deps) != 1:
+                errors.append(f"转换节点 {node.get('id')} 必须有且仅有一个上游节点")
+        elif not deps:
+            continue
+
+    return errors
+
+
+def _topo_order(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    index = {node["id"]: node for node in nodes}
+    indegree = {node["id"]: 0 for node in nodes}
+    children: dict[str, list[str]] = {node["id"]: [] for node in nodes}
+    for node in nodes:
+        for dep in node.get("depends_on") or []:
+            if dep in index:
+                indegree[node["id"]] += 1
+                children[dep].append(node["id"])
+
+    queue = [node for node in nodes if indegree[node["id"]] == 0]
+    ordered: list[dict[str, Any]] = []
+    while queue:
+        current = queue.pop(0)
+        ordered.append(current)
+        for child in children[current["id"]]:
+            indegree[child] -= 1
+            if indegree[child] == 0:
+                queue.append(index[child])
+    return ordered
+
+
+# --------------------------------------------------------------------------- 运行
+
+
+def _node_state(run: WorkflowRun) -> dict[str, dict[str, Any]]:
+    return copy.deepcopy((run.stats or {}).get("nodes") or {})
+
+
+def _save_node_state(run: WorkflowRun, states: dict[str, dict[str, Any]]) -> None:
+    run.stats = {"nodes": states}
+
+
+def start_workflow_run(
+    db: Session,
+    workflow_id: int,
+    *,
+    trigger_kind: str = "manual",
+    storage: Storage | None = None,
+    session_factory=None,
+) -> WorkflowRun:
+    workflow = db.get(Workflow, workflow_id)
+    if workflow is None:
+        raise WorkflowError(f"工作流 {workflow_id} 不存在")
+    if not workflow.enabled:
+        raise WorkflowError("工作流已停用")
+    errors = validate_dag(db, workflow.dag)
+    if errors:
+        raise WorkflowError("DAG 校验失败：" + "；".join(errors))
+
+    states = {}
+    for node in dag_nodes(workflow.dag):
+        states[node["id"]] = {
+            "task_id": node["task_id"],
+            "alias": node.get("alias"),
+            "status": "pending",
+            "batch_id": None,
+            "attempts": 0,
+            "records": 0,
+            "error": None,
+            "started_at": None,
+            "finished_at": None,
+        }
+
+    run = WorkflowRun(
+        workflow_id=workflow.id,
+        status="running",
+        trigger_kind=trigger_kind,
+        stats={"nodes": states},
+        started_at=utcnow(),
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+
+    _dispatch_ready(db, run, storage, session_factory)
+    return run
+
+
+def on_batch_terminal(
+    db: Session,
+    batch_id: int,
+    storage: Storage | None = None,
+    session_factory=None,
+) -> None:
+    batch = db.get(Batch, batch_id)
+    if batch is None or batch.workflow_run_id is None:
+        return
+    run = db.get(WorkflowRun, batch.workflow_run_id)
+    if run is None or run.status not in ("running", "paused"):
+        return
+
+    states = _node_state(run)
+    matched = None
+    for node_id, state in states.items():
+        if state.get("batch_id") == batch.id:
+            matched = node_id
+            break
+    if matched is None:
+        return
+
+    state = states[matched]
+    state["status"] = _BATCH_TO_NODE.get(batch.status, "failed")
+    state["records"] = batch.record_count
+    state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+    state["error"] = batch.error
+    _save_node_state(run, states)
+    db.commit()
+
+    _dispatch_ready(db, run, storage, session_factory)
+
+
+def retry_failed_nodes(
+    db: Session,
+    run: WorkflowRun,
+    *,
+    storage: Storage | None = None,
+    session_factory=None,
+) -> WorkflowRun:
+    workflow = db.get(Workflow, run.workflow_id)
+    if workflow is None:
+        raise WorkflowError("工作流不存在")
+    if run.status not in ("failed", "partial", "cancelled"):
+        raise WorkflowError(f"当前状态 {run.status} 不能重跑失败节点")
+
+    states = _node_state(run)
+    reset = False
+    for node in dag_nodes(workflow.dag):
+        state = states.get(node["id"])
+        if state and state.get("status") in ("failed", "cancelled", "blocked"):
+            state.update(
+                {"status": "pending", "batch_id": None, "error": None, "finished_at": None}
+            )
+            reset = True
+    if not reset:
+        raise WorkflowError("没有失败节点可重跑")
+
+    run.status = "running"
+    run.error = None
+    run.finished_at = None
+    _save_node_state(run, states)
+    db.commit()
+
+    _dispatch_ready(db, run, storage, session_factory)
+    return run
+
+
+def _dispatch_ready(
+    db: Session,
+    run: WorkflowRun,
+    storage: Storage | None,
+    session_factory,
+) -> None:
+    workflow = db.get(Workflow, run.workflow_id)
+    if workflow is None:
+        return
+    nodes = _topo_order(dag_nodes(workflow.dag))
+    state_map = _node_state(run)
+    node_map = _node_map(workflow.dag)
+    changed = False
+
+    for node in nodes:
+        state = state_map.get(node["id"])
+        if state is None:
+            continue
+        if state.get("status") != "pending":
+            continue
+
+        deps = node.get("depends_on") or []
+        dep_states = [state_map.get(dep) or {"status": "pending"} for dep in deps]
+        if any(dep.get("status") in ("failed", "cancelled", "blocked") for dep in dep_states):
+            state["status"] = "blocked"
+            state["error"] = "上游节点失败"
+            changed = True
+            continue
+        if not all(dep.get("status") in ("success", "partial") for dep in dep_states):
+            continue
+
+        task = db.get(Task, node.get("task_id") or -1)
+        if task is None:
+            state["status"] = "failed"
+            state["error"] = "任务不存在"
+            changed = True
+            continue
+
+        try:
+            input_spec = _input_spec(db, node, node_map, state_map)
+            batch = create_batch(
+                db,
+                task,
+                trigger_kind="workflow",
+                params_override=node.get("params_override") or None,
+                workflow_run_id=run.id,
+                input_spec=input_spec,
+            )
+            state["batch_id"] = batch.id
+            state["status"] = "running"
+            state["started_at"] = datetime.now().isoformat(timespec="seconds")
+            state["finished_at"] = None
+            state["attempts"] = int(state.get("attempts") or 0) + 1
+            state["error"] = None
+            state.pop("records", None)
+            changed = True
+
+            if batch.status == "splitting" and storage is not None and session_factory is not None:
+                split_batch_task(batch.id, storage, session_factory)
+        except Exception as exc:  # noqa: BLE001 - 单节点失败不应中断其他分支
+            logger.exception("工作流节点 %s 派发失败", node["id"])
+            state["status"] = "failed"
+            state["error"] = str(exc)
+            changed = True
+
+    if changed:
+        _save_node_state(run, state_map)
+        db.commit()
+
+    _finalize_if_done(db, run)
+
+
+def _input_spec(
+    db: Session,
+    node: dict[str, Any],
+    node_map: dict[str, dict[str, Any]],
+    state_map: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    task = db.get(Task, node["task_id"])
+    if task is None or task.package is None or task.package.type != "transform":
+        return None
+
+    dep_id = (node.get("depends_on") or [None])[0]
+    dep_node = node_map.get(dep_id) if dep_id else None
+    dep_state = state_map.get(dep_id) if dep_id else None
+    if not dep_node or not dep_state or not dep_state.get("batch_id"):
+        raise WorkflowError("转换节点缺少可用的上游批次")
+
+    dep_task = db.get(Task, dep_node["task_id"])
+    if dep_task is None or dep_task.data_source_id is None:
+        raise WorkflowError("上游节点缺少数据源")
+
+    return {
+        "batch_id": dep_state["batch_id"],
+        "data_source_id": dep_task.data_source_id,
+        "table": dep_task.target_table or f"collector_{dep_task.id}",
+        "node_id": dep_id,
+    }
+
+
+def _finalize_if_done(db: Session, run: WorkflowRun) -> None:
+    states = _node_state(run)
+    if not states:
+        return
+    statuses = [state.get("status") for state in states.values()]
+    if any(status in ("pending", "running") for status in statuses):
+        return
+
+    if any(status in ("failed", "blocked") for status in statuses):
+        status = "failed"
+    elif any(status == "cancelled" for status in statuses):
+        status = "cancelled"
+    elif any(status == "partial" for status in statuses):
+        status = "partial"
+    else:
+        status = "success"
+
+    run.status = status
+    run.finished_at = utcnow()
+    db.commit()
+    logger.info("工作流运行 %s 结束：%s", run.id, status)
+
+
+def workflow_summary(run: WorkflowRun) -> dict[str, Any]:
+    return {
+        "id": run.id,
+        "workflow_id": run.workflow_id,
+        "status": run.status,
+        "trigger_kind": run.trigger_kind,
+        "stats": run.stats or {},
+        "error": run.error,
+        "started_at": run.started_at,
+        "finished_at": run.finished_at,
+        "created_at": run.created_at,
+    }
