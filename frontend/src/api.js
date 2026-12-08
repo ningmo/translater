@@ -73,6 +73,7 @@ export const api = {
     attempts: (shardId) => http.get(`/batches/shards/${shardId}/attempts`),
     timeline: (id) => http.get(`/batches/${id}/timeline`),
     replay: (id) => http.post(`/batches/${id}/replay`),
+    attemptLog: (attemptId) => http.get(`/batches/attempts/${attemptId}/log`, { responseType: 'text' }),
   },
   // Worker
   workers: {
@@ -96,6 +97,9 @@ export const api = {
     getRun: (id) => http.get(`/workflow-runs/${id}`),
     runTimeline: (id) => http.get(`/workflow-runs/${id}/timeline`),
     retryFailed: (id) => http.post(`/workflow-runs/${id}/retry-failed`),
+    pauseRun: (id) => http.post(`/workflow-runs/${id}/pause`),
+    resumeRun: (id) => http.post(`/workflow-runs/${id}/resume`),
+    cancelRun: (id) => http.post(`/workflow-runs/${id}/cancel`),
   },
   triggers: {
     list: () => http.get('/triggers'),
@@ -114,6 +118,7 @@ export const api = {
   },
   exports: {
     create: (data) => http.post('/exports', data),
+    get: (id) => http.get(`/exports/jobs/${id}`),
     downloadUrl: (key) => `/api/exports/download?key=${encodeURIComponent(key)}`,
   },
   eventsUrl: (batchId) => `/api/batches/${batchId}/events`,

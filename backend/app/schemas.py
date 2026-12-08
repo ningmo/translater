@@ -415,6 +415,10 @@ class ClaimResponse(BaseModel):
     shards: list[ShardJob] = Field(default_factory=list)
 
 
+class ShardHeartbeatRequest(BaseModel):
+    worker_id: str
+
+
 class ProgressRequest(BaseModel):
     worker_id: str
     done: int = 0
@@ -434,6 +438,7 @@ class FinishRequest(BaseModel):
     error_type: str | None = None
     error_message: str | None = None
     traceback: str | None = None
+    log_text: str | None = None
     checkpoint: dict[str, Any] | None = None
     schema_def: dict[str, Any] | None = None
     log_tail: str | None = None
@@ -457,6 +462,7 @@ class WorkflowCreate(BaseModel):
     group_id: int | None = None
     description: str | None = None
     dag: WorkflowDag = Field(default_factory=WorkflowDag)
+    timeout_s: int = Field(default=0, ge=0, le=86400)
     enabled: bool = True
 
 
@@ -465,6 +471,7 @@ class WorkflowUpdate(BaseModel):
     group_id: int | None = None
     description: str | None = None
     dag: WorkflowDag | None = None
+    timeout_s: int | None = Field(default=None, ge=0, le=86400)
     enabled: bool | None = None
 
 
@@ -474,6 +481,7 @@ class WorkflowOut(BaseModel):
     group_id: int | None = None
     description: str | None = None
     dag: dict[str, Any] = Field(default_factory=dict)
+    timeout_s: int = 0
     enabled: bool = True
     node_count: int = 0
     created_at: datetime
@@ -550,6 +558,7 @@ class ExportRequest(BaseModel):
     format: Literal["csv", "xlsx", "jsonl", "parquet"] = "csv"
     batch_id: int | None = None
     limit: int | None = Field(default=None, ge=1, le=2000000)
+    wait: bool = True
 
 
 class ExportOut(BaseModel):
@@ -558,6 +567,19 @@ class ExportOut(BaseModel):
     format: str
     rows: int
     file_size: int
+
+
+class ExportJobOut(BaseModel):
+    id: int
+    batch_id: int
+    format: str
+    status: str
+    rows: int = 0
+    file_uri: str | None = None
+    download_url: str | None = None
+    error: str | None = None
+    created_at: datetime
+    finished_at: datetime | None = None
 
 
 class StreamEvent(BaseModel):

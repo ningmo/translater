@@ -63,6 +63,11 @@ def split_batch_task(
         strategy = {**DEFAULT_STRATEGY, **(task.split_strategy or {})}
         params = dict(batch.params_snapshot or task.params or {})
         result = _run_plan(storage, package, manifest, params, strategy)
+        # 拆分期间批次可能被取消/暂停，落库前重新确认状态
+        db.refresh(batch)
+        if batch.status != "splitting":
+            logger.info("批次 %s 状态已变为 %s，跳过拆分落库", batch.id, batch.status)
+            return
         _materialize(db, batch, result, manifest, strategy)
         db.commit()
         if result.truncated:

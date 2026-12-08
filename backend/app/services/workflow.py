@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import copy
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from ..models import Batch, Task, Workflow, WorkflowRun, utcnow
 from ..storage import Storage
-from .execution import create_batch
+from .execution import cancel_batch, create_batch, pause_batch, resume_batch
 from .splitting import split_batch_task
 
 logger = logging.getLogger(__name__)
@@ -276,6 +276,8 @@ def _dispatch_ready(
     storage: Storage | None,
     session_factory,
 ) -> None:
+    if run.status != "running":
+        return
     workflow = db.get(Workflow, run.workflow_id)
     if workflow is None:
         return
@@ -378,6 +380,104 @@ def _dispatch_ready(
         db.commit()
 
     _finalize_if_done(db, run)
+
+
+def _active_batches(db: Session, run_id: int) -> list[Batch]:
+    return db.scalars(
+        select(Batch).where(
+            Batch.workflow_run_id == run_id,
+            Batch.status.in_(("pending", "running", "splitting", "paused")),
+        )
+    ).all()
+
+
+def pause_run(db: Session, run: WorkflowRun) -> WorkflowRun:
+    if run.status != "running":
+        raise WorkflowError(f"当前状态 {run.status} 不能暂停")
+    run.status = "paused"
+    db.commit()
+    for batch in _active_batches(db, run.id):
+        if batch.status in ("pending", "running"):
+            try:
+                pause_batch(db, batch)
+            except Exception:  # noqa: BLE001 - 单个批次暂停失败不影响整体
+                logger.warning("批次 %s 暂停失败", batch.id, exc_info=True)
+    return run
+
+
+def resume_run(
+    db: Session,
+    run: WorkflowRun,
+    storage: Storage | None = None,
+    session_factory=None,
+) -> WorkflowRun:
+    if run.status != "paused":
+        raise WorkflowError(f"当前状态 {run.status} 不能恢复")
+    run.status = "running"
+    run.finished_at = None
+    db.commit()
+    for batch in _active_batches(db, run.id):
+        if batch.status == "paused":
+            try:
+                resume_batch(db, batch)
+            except Exception:  # noqa: BLE001
+                logger.warning("批次 %s 恢复失败", batch.id, exc_info=True)
+    _dispatch_ready(db, run, storage, session_factory)
+    return run
+
+
+def terminate_run(db: Session, run: WorkflowRun, *, status: str, error: str | None = None) -> WorkflowRun:
+    if run.status in ("success", "partial", "failed", "cancelled"):
+        raise WorkflowError(f"运行已结束（{run.status}）")
+    now = datetime.now()
+    run.status = status
+    run.error = error
+    run.finished_at = utcnow()
+
+    states = _node_state(run)
+    for state in states.values():
+        if state.get("status") in ("pending", "running"):
+            state["status"] = status
+            state["finished_at"] = now.isoformat(timespec="seconds")
+    _save_node_state(run, states)
+    db.commit()
+
+    for batch in _active_batches(db, run.id):
+        try:
+            cancel_batch(db, batch)
+        except Exception:  # noqa: BLE001
+            logger.warning("批次 %s 取消失败", batch.id, exc_info=True)
+    return run
+
+
+def cancel_run(db: Session, run: WorkflowRun) -> WorkflowRun:
+    return terminate_run(db, run, status="cancelled")
+
+
+def scan_timed_out_runs(db: Session, storage: Storage | None = None, session_factory=None) -> int:
+    rows = db.execute(
+        select(WorkflowRun, Workflow)
+        .join(Workflow, WorkflowRun.workflow_id == Workflow.id)
+        .where(WorkflowRun.status == "running", Workflow.timeout_s > 0)
+    ).all()
+    now = utcnow()
+    cancelled = 0
+    for run, workflow in rows:
+        if run.started_at is None:
+            continue
+        if run.started_at + timedelta(seconds=workflow.timeout_s) >= now:
+            continue
+        try:
+            terminate_run(
+                db,
+                run,
+                status="failed",
+                error=f"执行超时（超过 {workflow.timeout_s} 秒）",
+            )
+            cancelled += 1
+        except WorkflowError:
+            continue
+    return cancelled
 
 
 def _render_params(value: Any, state_map: dict[str, dict[str, Any]]) -> Any:

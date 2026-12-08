@@ -255,6 +255,16 @@ def housekeeping(db: Session) -> None:
         shard.status = "pending"
         shard.next_retry_at = None
 
+    # 已取消批次下残留的待执行分片统一置为取消
+    db.execute(
+        update(Shard)
+        .where(
+            Shard.status.in_(("pending", "retry_wait")),
+            Shard.batch_id.in_(select(Batch.id).where(Batch.status == "cancelled")),
+        )
+        .values(status=CANCELLED, finished_at=now)
+    )
+
     stale_splits = db.scalars(
         select(Batch).where(
             Batch.status == "splitting",
@@ -506,18 +516,29 @@ def finish_shard(db: Session, shard: Shard, payload: Any) -> None:
             shard.attempt = max(0, shard.attempt - 1)
             shard.error_message = None
     else:
-        policy = {**DEFAULT_RETRY, **((task.retry_policy if task else None) or {})}
-        max_attempts = int(policy.get("max_attempts", 5))
-        shard.error_message = payload.error_message or "执行失败"
-        retryable = payload.error_type != "fatal"
-        if retryable and shard.attempt < max_attempts:
-            shard.status = "retry_wait"
-            shard.next_retry_at = now + timedelta(
-                seconds=next_retry_delay(policy, shard.attempt)
-            )
-        else:
-            shard.status = FAILED
+        if batch is not None and batch.status == "cancelled":
+            shard.status = CANCELLED
             shard.finished_at = now
+            shard.error_message = payload.error_message
+        elif batch is not None and batch.status == "paused":
+            # 暂停期间失败：回到待执行，恢复后从断点继续
+            shard.status = "pending"
+            shard.attempt = max(0, shard.attempt - 1)
+            shard.error_message = None
+            shard.next_retry_at = None
+        else:
+            policy = {**DEFAULT_RETRY, **((task.retry_policy if task else None) or {})}
+            max_attempts = int(policy.get("max_attempts", 5))
+            shard.error_message = payload.error_message or "执行失败"
+            retryable = payload.error_type != "fatal"
+            if retryable and shard.attempt < max_attempts:
+                shard.status = "retry_wait"
+                shard.next_retry_at = now + timedelta(
+                    seconds=next_retry_delay(policy, shard.attempt)
+                )
+            else:
+                shard.status = FAILED
+                shard.finished_at = now
 
     if batch is not None:
         recompute_batch(db, batch)

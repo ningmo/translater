@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
+from fastapi.responses import PlainTextResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -30,7 +31,7 @@ from ..services.splitting import split_batch_task
 from ..services.preview import preview_table
 from ..services.serialize import attempt_out, batch_out, shard_out
 from ..services.workflow import on_batch_terminal
-from ..storage import Storage, get_storage_dep
+from ..storage import Storage, get_storage_dep, key_from_uri
 
 router = APIRouter(prefix="/batches", tags=["批次"])
 
@@ -183,6 +184,25 @@ def preview_batch(
         limit=limit,
     )
     return TablePreview(**data)
+
+
+@router.get("/attempts/{attempt_id}/log", response_class=PlainTextResponse)
+def attempt_log(
+    attempt_id: int,
+    db: Session = Depends(get_db),
+    storage: Storage = Depends(get_storage_dep),
+) -> PlainTextResponse:
+    attempt = db.get(ShardAttempt, attempt_id)
+    if attempt is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"尝试记录 {attempt_id} 不存在")
+    if not attempt.log_uri:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "该次尝试没有保存完整日志")
+    handle = storage.open(key_from_uri(attempt.log_uri))
+    try:
+        data = handle.read()
+    finally:
+        handle.close()
+    return PlainTextResponse(data.decode("utf-8", errors="replace"))
 
 
 @router.get("/shards/{shard_id}/attempts", response_model=list[AttemptOut])

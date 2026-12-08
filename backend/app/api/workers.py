@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -16,6 +18,7 @@ from ..schemas import (
     FinishRequest,
     ProgressRequest,
     ProgressResponse,
+    ShardHeartbeatRequest,
     ShardJob,
     WorkerHeartbeat,
     WorkerOut,
@@ -84,6 +87,27 @@ def claim(payload: ClaimRequest, db: Session = Depends(get_db)) -> ClaimResponse
     return ClaimResponse(shards=[ShardJob(**job) for job in jobs])
 
 
+@router.post("/shards/{shard_id}/heartbeat", response_model=ProgressResponse)
+def shard_heartbeat(
+    shard_id: int, payload: ShardHeartbeatRequest, db: Session = Depends(get_db)
+) -> ProgressResponse:
+    """独立心跳：不携带进度，只续租分片，避免长请求期间被看门狗回收。"""
+    shard = _get_shard_for_worker(db, shard_id, payload.worker_id)
+    shard.heartbeat_at = utcnow()
+    worker = db.get(Worker, payload.worker_id)
+    if worker is not None:
+        worker.last_seen_at = utcnow()
+    db.commit()
+
+    batch = shard.batch
+    cancel = bool(
+        shard.status == "cancelled"
+        or (batch is not None and batch.status in ("paused", "cancelled"))
+    )
+    reason = f"批次状态：{batch.status}" if cancel and batch is not None else None
+    return ProgressResponse(cancel=cancel, reason=reason)
+
+
 @router.post("/shards/{shard_id}/progress", response_model=ProgressResponse)
 def progress(shard_id: int, payload: ProgressRequest, db: Session = Depends(get_db)) -> ProgressResponse:
     shard = _get_shard_for_worker(db, shard_id, payload.worker_id)
@@ -107,6 +131,29 @@ def finish(
     if shard.status != "running":
         return {"ok": True, "ignored": True, "status": shard.status}
     finish_shard(db, shard, payload)
+
+    if payload.log_text:
+        from sqlalchemy import select as _select
+
+        from ..models import ShardAttempt
+
+        attempt = db.scalar(
+            _select(ShardAttempt)
+            .where(ShardAttempt.shard_id == shard.id)
+            .order_by(ShardAttempt.id.desc())
+        )
+        if attempt is not None:
+            key = f"logs/shard-{shard.id}-attempt-{attempt.attempt_no}-{uuid4().hex[:8]}.log"
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=".log", delete=False, encoding="utf-8", errors="replace"
+            ) as handle:
+                handle.write(payload.log_text)
+                temp_path = Path(handle.name)
+            try:
+                attempt.log_uri = storage.save_file(temp_path, key)
+            finally:
+                temp_path.unlink(missing_ok=True)
+            db.commit()
 
     batch = db.get(Batch, shard.batch_id)
     if batch is not None and batch.workflow_run_id is not None and batch.status in (

@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -62,13 +63,20 @@ def run_shard(
     cancel_file = workdir / "cancel"
     proc: subprocess.Popen | None = None
     log_lines: deque[str] = deque(maxlen=500)
+    log_path = workdir / "child.log"
+    log_handle = log_path.open("w", encoding="utf-8", errors="replace")
     schema_def: dict[str, Any] | None = None
+    heartbeat_stop = threading.Event()
 
     try:
         zip_path = _ensure_package(client, config, job["package"])
         payload = {**job, "package_path": str(zip_path), "cancel_file": str(cancel_file)}
         job_path = workdir / "job.json"
         job_path.write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
+        try:
+            os.chmod(job_path, 0o600)
+        except OSError:
+            pass
 
         python = sys.executable
         if config.isolate:
@@ -107,6 +115,11 @@ def run_shard(
             },
             logger,
         )
+        try:
+            log_handle.close()
+        except OSError:
+            pass
+        shutil.rmtree(workdir, ignore_errors=True)
         return
 
     events: queue.Queue = queue.Queue()
@@ -120,6 +133,16 @@ def run_shard(
 
     threading.Thread(target=pump, args=(proc.stdout, "out"), daemon=True).start()
     threading.Thread(target=pump, args=(proc.stderr, "err"), daemon=True).start()
+
+    def heartbeat_loop() -> None:
+        while not heartbeat_stop.wait(20):
+            try:
+                if client.shard_heartbeat(shard_id, worker_id):
+                    cancel_file.touch()
+            except ApiError as exc:
+                logger.debug("分片心跳失败：%s", exc)
+
+    threading.Thread(target=heartbeat_loop, daemon=True).start()
 
     state: dict[str, Any] = {"final": None, "cancel": None}
 
@@ -195,6 +218,10 @@ def run_shard(
             handle_out(line)
         elif kind == "err" and line is not None:
             log_lines.append(line)
+            try:
+                log_handle.write(line + "\n")
+            except OSError:
+                pass
 
         now = time.monotonic()
 
@@ -225,8 +252,21 @@ def run_shard(
         proc.kill()
         returncode = proc.wait()
 
+    heartbeat_stop.set()
     final = state["final"]
     tail = "\n".join(log_lines)[-4000:]
+
+    full_log = ""
+    try:
+        log_handle.flush()
+        log_handle.close()
+        size = log_path.stat().st_size
+        with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+            if size > 512 * 1024:
+                handle.seek(size - 512 * 1024)
+            full_log = handle.read()
+    except OSError:
+        full_log = tail
 
     if final is None:
         if state["cancel"] == "api":
@@ -278,9 +318,11 @@ def run_shard(
             **final,
             "schema_def": schema_def,
             "log_tail": tail,
+            "log_text": full_log[-512 * 1024 :],
         },
         logger,
     )
+    shutil.rmtree(workdir, ignore_errors=True)
 
 
 def _report(client: ApiClient, shard_id: int, payload: dict[str, Any], logger: logging.Logger) -> None:

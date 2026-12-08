@@ -206,6 +206,12 @@
     </el-table>
   </el-dialog>
 
+  <el-dialog v-model="logVisible" title="执行日志" width="860px">
+    <div v-loading="logLoading">
+      <pre class="mono" style="max-height: 540px; overflow: auto; white-space: pre-wrap">{{ logText }}</pre>
+    </div>
+  </el-dialog>
+
   <el-dialog v-model="previewVisible" title="数据预览" width="880px">
     <div v-loading="previewLoading">
       <template v-if="previewData">
@@ -252,6 +258,9 @@ const attempts = ref([])
 const previewVisible = ref(false)
 const previewData = ref(null)
 const previewLoading = ref(false)
+const logVisible = ref(false)
+const logLoading = ref(false)
+const logText = ref('')
 const live = ref(false)
 const timelineRows = ref([])
 const timelineStart = ref(null)
@@ -411,7 +420,7 @@ function unsubscribe() {
 function startTimer() {
   stopTimer()
   timer = setInterval(async () => {
-    if (!detailVisible.value || !detail.value || live.value) return
+    if (!detailVisible.value || !detail.value) return
     await refreshDetail(detail.value.id)
     if (!['pending', 'running', 'paused', 'retry_wait'].includes(detail.value.status)) stopTimer()
     await load()
@@ -451,6 +460,19 @@ async function replayBatch() {
   subscribe(created.id)
 }
 
+async function openLog(attempt) {
+  logVisible.value = true
+  logLoading.value = true
+  logText.value = ''
+  try {
+    logText.value = await api.batches.attemptLog(attempt.id)
+  } catch {
+    logText.value = '日志读取失败'
+  } finally {
+    logLoading.value = false
+  }
+}
+
 async function openPreview() {
   previewVisible.value = true
   previewLoading.value = true
@@ -469,14 +491,22 @@ async function exportAs(format) {
   const batchId = detail.value.id
   const message = ElMessage({ message: `正在导出 ${format.toUpperCase()}…`, type: 'info', duration: 0 })
   try {
-    const result = await api.exports.create({ format, batch_id: batchId })
+    let job = await api.exports.create({ format, batch_id: batchId, wait: false })
+    const deadline = Date.now() + 10 * 60 * 1000
+    while (!['success', 'failed'].includes(job.status) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      job = await api.exports.get(job.id)
+    }
     message.close()
-    ElMessage.success(`已导出 ${result.rows} 行，开始下载`)
+    if (job.status !== 'success') {
+      ElMessage.error(job.error || '导出失败')
+      return
+    }
+    ElMessage.success(`已导出 ${job.rows} 行，开始下载`)
     const link = document.createElement('a')
-    link.href = api.exports.downloadUrl(String(result.file_uri).replace(/^\w+:/, ''))
+    link.href = job.download_url
     link.download = ''
     link.click()
-    await refreshDetail(batchId)
   } catch (error) {
     message.close()
   }

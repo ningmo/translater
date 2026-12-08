@@ -56,6 +56,10 @@
             style="width: 100%"
           />
         </el-form-item>
+        <el-form-item label="超时（秒）">
+          <el-input-number v-model="form.timeout_s" :min="0" :max="86400" />
+          <span class="muted" style="margin-left: 8px">0 表示不限制</span>
+        </el-form-item>
         <el-form-item label="说明" class="full">
           <el-input v-model="form.description" type="textarea" :rows="2" />
         </el-form-item>
@@ -178,6 +182,16 @@
       </div>
     </template>
     <template #footer>
+      <el-button v-if="runDetail?.status === 'running'" @click="runAction('pause')">暂停</el-button>
+      <el-button v-if="runDetail?.status === 'paused'" type="primary" @click="runAction('resume')">恢复</el-button>
+      <el-button
+        v-if="['running', 'paused'].includes(runDetail?.status)"
+        type="danger"
+        plain
+        @click="runAction('cancel')"
+      >
+        取消运行
+      </el-button>
       <el-button
         v-if="runDetail && ['failed', 'partial', 'cancelled'].includes(runDetail.status)"
         type="warning"
@@ -205,7 +219,7 @@ const saving = ref(false)
 
 const dialogVisible = ref(false)
 const editing = ref(null)
-const form = reactive({ name: '', group_id: null, description: '', nodes: [] })
+const form = reactive({ name: '', group_id: null, description: '', timeout_s: 0, nodes: [] })
 
 const runsVisible = ref(false)
 const runsLoading = ref(false)
@@ -240,7 +254,7 @@ async function loadMeta() {
 
 function openCreate() {
   editing.value = null
-  Object.assign(form, { name: '', group_id: null, description: '', nodes: [] })
+  Object.assign(form, { name: '', group_id: null, description: '', timeout_s: 0, nodes: [] })
   addNode()
   dialogVisible.value = true
 }
@@ -251,6 +265,7 @@ function openEdit(row) {
     name: row.name,
     group_id: row.group_id,
     description: row.description,
+    timeout_s: row.timeout_s || 0,
     nodes: (row.dag?.nodes || []).map((node) => ({
       id: node.id,
       task_id: node.task_id,
@@ -300,6 +315,7 @@ async function save() {
         name: form.name,
         group_id: form.group_id,
         description: form.description,
+        timeout_s: form.timeout_s,
         dag,
       })
     } else {
@@ -307,6 +323,7 @@ async function save() {
         name: form.name,
         group_id: form.group_id,
         description: form.description,
+        timeout_s: form.timeout_s,
         dag,
       })
     }
@@ -372,6 +389,17 @@ function startRunTimer() {
 function stopRunTimer() {
   if (runTimer) clearInterval(runTimer)
   runTimer = null
+}
+
+async function runAction(action) {
+  const id = runDetail.value.id
+  if (action === 'pause') runDetail.value = await api.workflows.pauseRun(id)
+  else if (action === 'resume') runDetail.value = await api.workflows.resumeRun(id)
+  else if (action === 'cancel') runDetail.value = await api.workflows.cancelRun(id)
+  ElMessage.success(action === 'pause' ? '已暂停' : action === 'resume' ? '已恢复' : '已取消')
+  await loadRunTimeline(id)
+  await refreshRuns()
+  startRunTimer()
 }
 
 async function retryFailed() {

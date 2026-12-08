@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
+import tempfile
 import uuid
 from datetime import date, datetime
 from pathlib import Path
@@ -14,12 +16,13 @@ from collector_core.datasource import build_connection_url
 from collector_core.read import iter_source_rows
 from sqlalchemy.orm import Session
 
-from ..models import DataSource
+from ..models import Batch, DataSource, ExportJob, Task, utcnow
 from ..security import decrypt_secret
 from ..storage import Storage
 
 FORMATS = ("csv", "xlsx", "jsonl", "parquet")
 PREVIEW_LIMIT = 50000
+logger = logging.getLogger(__name__)
 
 
 class ExportError(ValueError):
@@ -117,16 +120,35 @@ def _write_parquet(rows: Iterator[dict[str, Any]], handle: BinaryIO) -> int:
     except ImportError as exc:
         raise ExportError("导出 Parquet 需要 pyarrow：pip install pyarrow") from exc
 
-    buffered: list[dict[str, Any]] = []
+    writer = None
+    columns: list[str] | None = None
+    chunk: list[dict[str, Any]] = []
     count = 0
-    for row in rows:
-        buffered.append(row)
-        count += 1
-    if not buffered:
-        raise ExportError("没有可导出的数据")
 
-    table = pa.Table.from_pylist(buffered)
-    pq.write_table(table, handle)
+    def flush() -> None:
+        nonlocal writer, count
+        if not chunk:
+            return
+        assert columns is not None
+        normalized = [{column: row.get(column) for column in columns} for row in chunk]
+        table = pa.Table.from_pylist(normalized)
+        if writer is None:
+            writer = pq.ParquetWriter(handle, table.schema)
+        writer.write_table(table)
+        count += len(chunk)
+        chunk.clear()
+
+    for row in rows:
+        if columns is None:
+            columns = list(row.keys())
+        chunk.append(row)
+        if len(chunk) >= 5000:
+            flush()
+    flush()
+
+    if writer is None:
+        raise ExportError("没有可导出的数据")
+    writer.close()
     return count
 
 
@@ -138,39 +160,67 @@ _WRITERS = {
 }
 
 
-def export_table(
-    db: Session,
-    storage: Storage,
-    data_source: DataSource,
-    table: str,
-    *,
-    fmt: str,
-    batch_id: int | None = None,
-    limit: int | None = None,
-) -> dict[str, Any]:
+def create_export_job(db: Session, batch_id: int, fmt: str) -> ExportJob:
     fmt = fmt.lower()
     if fmt not in FORMATS:
         raise ExportError(f"不支持的导出格式：{fmt}")
+    job = ExportJob(batch_id=batch_id, format=fmt, status="pending")
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return job
 
-    import tempfile
 
-    rows = iter_rows(data_source, table, batch_id, limit)
-    suffix = "xlsx" if fmt == "xlsx" else fmt
-    key = f"exports/{datetime.utcnow().strftime('%Y%m%d')}/{uuid.uuid4().hex}.{suffix}"
+def run_export_job(job_id: int, session_factory, storage: Storage) -> None:
+    """后台执行导出：流式写临时文件，再上传对象存储。"""
+    db = session_factory()
+    try:
+        job = db.get(ExportJob, job_id)
+        if job is None:
+            return
+        job.status = "running"
+        job.error = None
+        db.commit()
 
-    with tempfile.TemporaryDirectory(prefix="export-") as tmp:
-        tmp_path = Path(tmp) / f"export.{suffix}"
-        with tmp_path.open("wb") as handle:
-            count = _WRITERS[fmt](rows, handle)
-        file_uri = storage.save_file(tmp_path, key)
+        batch = db.get(Batch, job.batch_id)
+        if batch is None:
+            raise ExportError("批次不存在")
+        task = db.get(Task, batch.task_id)
+        if task is None or task.data_source_id is None:
+            raise ExportError("任务未配置数据源")
+        data_source = db.get(DataSource, task.data_source_id)
+        if data_source is None:
+            raise ExportError("数据源不存在")
 
-    return {
-        "file_uri": file_uri,
-        "download_url": f"/api/exports/download?key={key}",
-        "format": fmt,
-        "rows": count,
-        "file_size": storage.size(key),
-    }
+        table = task.target_table or f"collector_{task.id}"
+        rows = iter_rows(data_source, table, batch.id, None)
+        suffix = "xlsx" if job.format == "xlsx" else job.format
+        key = f"exports/{utcnow():%Y%m%d}/{uuid.uuid4().hex}.{suffix}"
+
+        with tempfile.TemporaryDirectory(prefix="export-") as tmp:
+            tmp_path = Path(tmp) / f"export.{suffix}"
+            with tmp_path.open("wb") as handle:
+                count = _WRITERS[job.format](rows, handle)
+            job.file_uri = storage.save_file(tmp_path, key)
+
+        job.rows = count
+        job.status = "success"
+        job.finished_at = utcnow()
+        db.commit()
+    except Exception as exc:  # noqa: BLE001 - 后台任务必须落状态
+        logger.exception("导出任务 %s 失败", job_id)
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        job = db.get(ExportJob, job_id)
+        if job is not None:
+            job.status = "failed"
+            job.error = f"{exc.__class__.__name__}: {exc}"[:2000]
+            job.finished_at = utcnow()
+            db.commit()
+    finally:
+        db.close()
 
 
 def export_path(storage: Storage, key: str) -> Path:

@@ -22,8 +22,11 @@ from ..schemas import (
 )
 from ..services.workflow import (
     WorkflowError,
+    cancel_run,
     dag_nodes,
+    pause_run,
     retry_failed_nodes,
+    resume_run,
     start_workflow_run,
     validate_dag,
     workflow_summary,
@@ -55,6 +58,7 @@ def _out(workflow: Workflow) -> WorkflowOut:
         group_id=workflow.group_id,
         description=workflow.description,
         dag=workflow.dag or {},
+        timeout_s=workflow.timeout_s or 0,
         enabled=workflow.enabled,
         node_count=len(dag_nodes(workflow.dag)),
         created_at=workflow.created_at,
@@ -129,6 +133,7 @@ def create_workflow(payload: WorkflowCreate, db: Session = Depends(get_db)) -> W
         group_id=payload.group_id,
         description=payload.description,
         dag=dag,
+        timeout_s=payload.timeout_s,
         enabled=payload.enabled,
     )
     db.add(workflow)
@@ -170,6 +175,8 @@ def update_workflow(
         if data["group_id"] is not None and db.get(TaskGroup, data["group_id"]) is None:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "分组不存在")
         workflow.group_id = data["group_id"]
+    if "timeout_s" in data and data["timeout_s"] is not None:
+        workflow.timeout_s = data["timeout_s"]
     for field in ("name", "description", "enabled"):
         if field in data and data[field] is not None:
             setattr(workflow, field, data[field])
@@ -251,6 +258,39 @@ def _parse_iso(value) -> datetime | None:
         return datetime.fromisoformat(str(value))
     except ValueError:
         return None
+
+
+def _run_action(db: Session, run: WorkflowRun, action) -> WorkflowRunDetail:
+    try:
+        action()
+    except WorkflowError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    db.refresh(run)
+    return _run_detail(db, run)
+
+
+@runs_router.post("/{run_id}/pause", response_model=WorkflowRunDetail)
+def pause_workflow_run(run_id: int, db: Session = Depends(get_db)) -> WorkflowRunDetail:
+    run = _get_run(db, run_id)
+    return _run_action(db, run, lambda: pause_run(db, run))
+
+
+@runs_router.post("/{run_id}/resume", response_model=WorkflowRunDetail)
+def resume_workflow_run(
+    run_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    storage: Storage = Depends(get_storage_dep),
+) -> WorkflowRunDetail:
+    run = _get_run(db, run_id)
+    factory = getattr(request.app.state, "session_factory", SessionLocal)
+    return _run_action(db, run, lambda: resume_run(db, run, storage, factory))
+
+
+@runs_router.post("/{run_id}/cancel", response_model=WorkflowRunDetail)
+def cancel_workflow_run(run_id: int, db: Session = Depends(get_db)) -> WorkflowRunDetail:
+    run = _get_run(db, run_id)
+    return _run_action(db, run, lambda: cancel_run(db, run))
 
 
 @runs_router.get("/{run_id}/timeline", response_model=TimelineOut)

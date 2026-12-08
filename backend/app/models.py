@@ -167,6 +167,7 @@ class Workflow(TimestampMixin, Base):
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(Text)
     dag: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+    timeout_s: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
 
@@ -368,3 +369,32 @@ class Trigger(TimestampMixin, Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     last_fired_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     last_status: Mapped[Optional[str]] = mapped_column(String(255))
+
+
+# --------------------------------------------------------------------------- 异步导出
+
+
+class ExportJob(TimestampMixin, Base):
+    __tablename__ = "export_job"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    batch_id: Mapped[int] = mapped_column(
+        ForeignKey("batch.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    format: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
+    rows: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    file_uri: Mapped[Optional[str]] = mapped_column(String(512))
+    error: Mapped[Optional[str]] = mapped_column(Text)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+
+
+# --------------------------------------------------------------------------- 运行时租约
+
+
+class RuntimeLease(TimestampMixin, Base):
+    __tablename__ = "runtime_lease"
+
+    name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner: Mapped[str] = mapped_column(String(128), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)

@@ -8,6 +8,8 @@ API 多实例部署时依赖数据库行锁（``UPDATE ... WHERE next_run_at = ?
 from __future__ import annotations
 
 import logging
+import os
+import socket
 import threading
 import time
 from datetime import datetime, timedelta
@@ -208,20 +210,27 @@ class _Scheduler(threading.Thread):
         self._stop = threading.Event()
         self._last_alert_scan = 0.0
         self._last_file_scan = 0.0
+        self.owner = f"{socket.gethostname()}:{os.getpid()}"
 
     def run(self) -> None:
         logger.info("调度线程已启动")
         while not self._stop.wait(SCAN_INTERVAL):
             db = self.session_factory()
             try:
+                from .lease import acquire_lease
+
+                if not acquire_lease(db, "scheduler", self.owner, 120):
+                    continue
                 housekeeping(db)
                 trigger_due_schedules(db, storage=self.storage, session_factory=self.session_factory)
                 now = time.time()
                 if now - self._last_alert_scan > 60:
                     self._last_alert_scan = now
                     from .alerts import scan_stalled_batches
+                    from .workflow import scan_timed_out_runs
 
                     scan_stalled_batches(db)
+                    scan_timed_out_runs(db, self.storage, self.session_factory)
                 if now - self._last_file_scan > 10:
                     self._last_file_scan = now
                     from .triggers import scan_file_triggers

@@ -115,6 +115,14 @@ class ApiClient:
         )
         return bool(payload and payload.get("cancel"))
 
+    def shard_heartbeat(self, shard_id: int, worker_id: str) -> bool:
+        payload = self._request(
+            "POST",
+            f"/api/workers/shards/{shard_id}/heartbeat",
+            json={"worker_id": worker_id},
+        )
+        return bool(payload and payload.get("cancel"))
+
     def finish(self, shard_id: int, payload: dict) -> dict:
         return self._request("POST", f"/api/workers/shards/{shard_id}/finish", json=payload)
 

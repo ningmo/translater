@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 import tempfile
 import threading
@@ -43,8 +44,27 @@ def _watch_cancel(path: Path, event: threading.Event) -> None:
         time.sleep(0.2)
 
 
+def _apply_resource_limits() -> None:
+    """POSIX 下限制任务子进程的内存与 CPU；Windows 暂不支持，直接跳过。"""
+    if os.name != "posix":
+        return
+    try:
+        import resource
+
+        memory_mb = int(os.environ.get("COLLECTOR_TASK_MEMORY_MB", "2048"))
+        if memory_mb > 0:
+            limit = memory_mb * 1024 * 1024
+            resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+        cpu_seconds = int(os.environ.get("COLLECTOR_TASK_CPU_SECONDS", "0"))
+        if cpu_seconds > 0:
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
+    except Exception:  # noqa: BLE001 - 限制失败不应阻止任务执行
+        logging.getLogger("exec_shard").warning("设置资源限制失败", exc_info=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = argv or sys.argv
+    _apply_resource_limits()
     if len(argv) < 2:
         print("usage: exec_shard.py <job.json>", file=sys.stderr)
         return 2
