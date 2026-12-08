@@ -69,6 +69,8 @@ export const api = {
     retryFailed: (id) => http.post(`/batches/${id}/retry-failed`),
     preview: (id, params) => http.get(`/batches/${id}/preview`, { params }),
     attempts: (shardId) => http.get(`/batches/shards/${shardId}/attempts`),
+    timeline: (id) => http.get(`/batches/${id}/timeline`),
+    replay: (id) => http.post(`/batches/${id}/replay`),
   },
   // Worker
   workers: {
@@ -90,6 +92,7 @@ export const api = {
     runs: (id, params) => http.get(`/workflows/${id}/runs`, { params }),
     allRuns: (params) => http.get('/workflow-runs', { params }),
     getRun: (id) => http.get(`/workflow-runs/${id}`),
+    runTimeline: (id) => http.get(`/workflow-runs/${id}/timeline`),
     retryFailed: (id) => http.post(`/workflow-runs/${id}/retry-failed`),
   },
   schedules: {
@@ -126,6 +129,8 @@ export const STATUS_LABELS = {
   paused: '已暂停',
   retry_wait: '等待重试',
   split: '已拆分',
+  skipped: '已跳过',
+  blocked: '已阻塞',
   success: '成功',
   partial: '部分成功',
   failed: '失败',
@@ -139,6 +144,8 @@ export const STATUS_TYPES = {
   paused: 'warning',
   retry_wait: 'warning',
   split: 'info',
+  skipped: 'info',
+  blocked: 'info',
   success: 'success',
   partial: 'warning',
   failed: 'danger',

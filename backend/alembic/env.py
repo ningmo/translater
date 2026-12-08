@@ -22,6 +22,14 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 target_metadata = Base.metadata
+PLATFORM_TABLES = set(Base.metadata.tables)
+
+
+def include_object(obj, name, type_, reflected, compare_to):
+    """忽略目标库里由采集任务创建的表（prod_pg_items 等），只管理平台自身表。"""
+    if type_ == "table" and reflected and compare_to is None:
+        return name in PLATFORM_TABLES
+    return True
 
 
 def run_migrations_offline() -> None:
@@ -30,6 +38,7 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         compare_type=True,
+        include_object=include_object,
         dialect_opts={"paramstyle": "named"},
     )
     with context.begin_transaction():
@@ -47,6 +56,7 @@ def run_migrations_online() -> None:
             connection=connection,
             target_metadata=target_metadata,
             compare_type=True,
+            include_object=include_object,
             render_as_batch=connection.dialect.name == "sqlite",
         )
         with context.begin_transaction():

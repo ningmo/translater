@@ -1,6 +1,7 @@
 import os
 
 os.environ["COLLECTOR_AUTO_CREATE_TABLES"] = "false"
+os.environ["COLLECTOR_SCHEDULER_ENABLED"] = "false"
 
 import pytest
 from fastapi.testclient import TestClient

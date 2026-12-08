@@ -6,12 +6,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from datetime import datetime
+
 from ..db import SessionLocal, get_db
-from ..models import Task, TaskGroup, Workflow, WorkflowRun, utcnow
+from ..models import Batch, Task, TaskGroup, Workflow, WorkflowRun, utcnow
 from ..schemas import (
     WorkflowCreate,
     WorkflowNodeRun,
     WorkflowOut,
+    TimelineOut,
+    TimelineRow,
     WorkflowRunDetail,
     WorkflowRunOut,
     WorkflowUpdate,
@@ -80,6 +84,7 @@ def _run_detail(db: Session, run: WorkflowRun) -> WorkflowRunDetail:
                 task_name=task.name if task else None,
                 alias=node.get("alias"),
                 status=state.get("status") or "pending",
+                on_error=node.get("on_error") or [],
                 batch_id=state.get("batch_id"),
                 attempts=int(state.get("attempts") or 0),
                 records=int(state.get("records") or 0),
@@ -234,6 +239,42 @@ def list_runs(
     if workflow_id is not None:
         stmt = stmt.where(WorkflowRun.workflow_id == workflow_id)
     return [_run_out(db, run) for run in db.scalars(stmt).all()]
+
+
+def _parse_iso(value) -> datetime | None:
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+@runs_router.get("/{run_id}/timeline", response_model=TimelineOut)
+def run_timeline(run_id: int, db: Session = Depends(get_db)) -> TimelineOut:
+    run = _get_run(db, run_id)
+    workflow = db.get(Workflow, run.workflow_id)
+    states = (run.stats or {}).get("nodes") or {}
+    rows: list[TimelineRow] = []
+    for node in dag_nodes(workflow.dag if workflow else None):
+        state = states.get(node["id"]) or {}
+        batch = db.get(Batch, state["batch_id"]) if state.get("batch_id") else None
+        task = db.get(Task, node.get("task_id") or -1)
+        rows.append(
+            TimelineRow(
+                key=node["id"],
+                label=node.get("alias") or node["id"],
+                sublabel=task.name if task else None,
+                status=state.get("status") or "pending",
+                start=batch.started_at if batch else _parse_iso(state.get("started_at")),
+                end=batch.finished_at if batch else _parse_iso(state.get("finished_at")),
+                records=int(state.get("records") or 0),
+                batch_id=state.get("batch_id"),
+            )
+        )
+    return TimelineOut(run_id=run.id, start=run.started_at, end=run.finished_at, rows=rows)
 
 
 @runs_router.get("/{run_id}", response_model=WorkflowRunDetail)

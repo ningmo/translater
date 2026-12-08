@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -15,14 +15,18 @@ from ..schemas import (
     BatchOut,
     ShardOut,
     TablePreview,
+    TimelineOut,
+    TimelineRow,
 )
 from ..services.execution import (
     ExecutionError,
     cancel_batch,
     pause_batch,
+    replay_batch,
     resume_batch,
     retry_failed_shards,
 )
+from ..services.splitting import split_batch_task
 from ..services.preview import preview_table
 from ..services.serialize import attempt_out, batch_out, shard_out
 from ..services.workflow import on_batch_terminal
@@ -107,6 +111,56 @@ def cancel(
 @router.post("/{batch_id}/retry-failed", response_model=BatchOut)
 def retry_failed(batch_id: int, db: Session = Depends(get_db)) -> BatchOut:
     return _action(db, batch_id, retry_failed_shards)
+
+
+@router.post("/{batch_id}/replay", response_model=BatchOut, status_code=status.HTTP_201_CREATED)
+def replay(
+    batch_id: int,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    db: Session = Depends(get_db),
+    storage: Storage = Depends(get_storage_dep),
+) -> BatchOut:
+    batch = _get_batch(db, batch_id)
+    try:
+        new_batch = replay_batch(db, batch)
+    except ExecutionError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+
+    if new_batch.status == "splitting":
+        factory = getattr(request.app.state, "session_factory", SessionLocal)
+        background_tasks.add_task(split_batch_task, new_batch.id, storage, factory)
+    return batch_out(new_batch, new_batch.task.name)
+
+
+@router.get("/{batch_id}/timeline", response_model=TimelineOut)
+def batch_timeline(batch_id: int, db: Session = Depends(get_db)) -> TimelineOut:
+    batch = _get_batch(db, batch_id)
+    rows = db.execute(
+        select(ShardAttempt, Shard)
+        .join(Shard, ShardAttempt.shard_id == Shard.id)
+        .where(Shard.batch_id == batch_id)
+        .order_by(ShardAttempt.started_at, ShardAttempt.id)
+    ).all()
+    return TimelineOut(
+        batch_id=batch.id,
+        start=batch.started_at,
+        end=batch.finished_at,
+        rows=[
+            TimelineRow(
+                key=f"shard-{shard.id}-attempt-{attempt.attempt_no}",
+                label=f"分片 {shard.id} · 第 {attempt.attempt_no} 次",
+                sublabel=attempt.worker_id,
+                status=attempt.status,
+                start=attempt.started_at,
+                end=attempt.finished_at,
+                records=attempt.records,
+                batch_id=batch.id,
+                shard_id=shard.id,
+            )
+            for attempt, shard in rows
+        ],
+    )
 
 
 @router.get("/{batch_id}/preview", response_model=TablePreview)

@@ -103,6 +103,12 @@
           重跑失败分片
         </el-button>
         <el-button @click="openPreview">数据预览</el-button>
+        <el-button
+          v-if="['success', 'partial', 'failed', 'cancelled'].includes(detail.status)"
+          @click="replayBatch"
+        >
+          回放
+        </el-button>
         <el-dropdown @command="exportAs">
           <el-button type="primary" plain>
             导出数据<el-icon style="margin-left: 4px"><arrow-down /></el-icon>
@@ -120,7 +126,17 @@
         <span class="muted">批次参数：<span class="mono">{{ shortJson(detail.params_snapshot) }}</span></span>
       </div>
 
-      <el-table :data="shardTree" size="small" row-key="id" default-expand-all :tree-props="{ children: 'children' }">
+      <div class="section-title" style="margin-top: 16px">执行时间线</div>
+      <Gantt :rows="timelineRows" :start="timelineStart" :end="timelineEnd" />
+
+      <el-table
+        :data="shardTree"
+        size="small"
+        row-key="id"
+        default-expand-all
+        :tree-props="{ children: 'children' }"
+        style="margin-top: 12px"
+      >
         <el-table-column prop="id" label="分片" width="70" />
         <el-table-column label="层级" width="70">
           <template #default="{ row }">{{ row.split_level }}</template>
@@ -216,6 +232,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api, formatTime, STATUS_LABELS, STATUS_TYPES } from '../api'
+import Gantt from '../components/Gantt.vue'
 
 const route = useRoute()
 const items = ref([])
@@ -236,6 +253,9 @@ const previewVisible = ref(false)
 const previewData = ref(null)
 const previewLoading = ref(false)
 const live = ref(false)
+const timelineRows = ref([])
+const timelineStart = ref(null)
+const timelineEnd = ref(null)
 let eventSource = null
 
 const shardTree = computed(() => {
@@ -282,6 +302,18 @@ async function loadTasks() {
 
 async function refreshDetail(id) {
   detail.value = await api.batches.get(id)
+  await loadTimeline(id)
+}
+
+async function loadTimeline(id) {
+  try {
+    const data = await api.batches.timeline(id)
+    timelineRows.value = data.rows || []
+    timelineStart.value = data.start
+    timelineEnd.value = data.end
+  } catch {
+    timelineRows.value = []
+  }
 }
 
 async function openDetail(row) {
@@ -360,6 +392,7 @@ function refreshSoft() {
       const id = detail.value.id
       try {
         detail.value = await api.batches.get(id)
+        await loadTimeline(id)
       } catch {
         /* 批次可能已被删除 */
       }
@@ -406,6 +439,16 @@ async function openAttempts(shard) {
   attemptsShard.value = shard
   attemptsVisible.value = true
   attempts.value = await api.batches.attempts(shard.id)
+}
+
+async function replayBatch() {
+  const created = await api.batches.replay(detail.value.id)
+  ElMessage.success(`已创建回放批次 #${created.id}`)
+  await load()
+  detail.value = await api.batches.get(created.id)
+  await loadTimeline(created.id)
+  startTimer()
+  subscribe(created.id)
 }
 
 async function openPreview() {

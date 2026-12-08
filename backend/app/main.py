@@ -37,9 +37,11 @@ async def lifespan(_: FastAPI):
     if settings.auto_create_tables:
         init_db()
         seed_defaults()
-    scheduler = start_scheduler(SessionLocal, get_storage())
+    if settings.scheduler_enabled:
+        start_scheduler(SessionLocal, get_storage())
     yield
-    stop_scheduler()
+    if settings.scheduler_enabled:
+        stop_scheduler()
 
 
 app = FastAPI(

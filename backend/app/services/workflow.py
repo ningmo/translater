@@ -22,7 +22,7 @@ from .splitting import split_batch_task
 logger = logging.getLogger(__name__)
 
 TERMINAL_BATCH = {"success", "partial", "failed", "cancelled"}
-TERMINAL_NODE = {"success", "partial", "failed", "cancelled", "blocked"}
+TERMINAL_NODE = {"success", "partial", "failed", "cancelled", "blocked", "skipped"}
 _BATCH_TO_NODE = {
     "success": "success",
     "partial": "partial",
@@ -86,6 +86,11 @@ def validate_dag(db: Session, dag: dict[str, Any] | None) -> list[str]:
                 errors.append(f"节点 {node_id} 不能依赖自己")
             elif dep not in known:
                 errors.append(f"节点 {node_id} 依赖了不存在的节点 {dep}")
+        for target in node.get("on_error") or []:
+            if target == node_id:
+                errors.append(f"节点 {node_id} 的错误分支不能指向自己")
+            elif target not in known:
+                errors.append(f"节点 {node_id} 的错误分支指向了不存在的节点 {target}")
 
     # 环检测
     if not errors:
@@ -113,7 +118,9 @@ def _topo_order(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     indegree = {node["id"]: 0 for node in nodes}
     children: dict[str, list[str]] = {node["id"]: [] for node in nodes}
     for node in nodes:
-        for dep in node.get("depends_on") or []:
+        # 错误分支也是一条有向边：处理节点必须在触发节点之后；同时参与环检测
+        edges = list(node.get("depends_on") or []) + list(node.get("on_error") or [])
+        for dep in edges:
             if dep in index:
                 indegree[node["id"]] += 1
                 children[dep].append(node["id"])
@@ -264,61 +271,98 @@ def _dispatch_ready(
     workflow = db.get(Workflow, run.workflow_id)
     if workflow is None:
         return
-    nodes = _topo_order(dag_nodes(workflow.dag))
+    all_nodes = dag_nodes(workflow.dag)
+    nodes = _topo_order(all_nodes)
     state_map = _node_state(run)
     node_map = _node_map(workflow.dag)
+    gated = {target for node in all_nodes for target in (node.get("on_error") or [])}
     changed = False
 
-    for node in nodes:
-        state = state_map.get(node["id"])
-        if state is None:
-            continue
-        if state.get("status") != "pending":
-            continue
+    def trigger_error_branches(node: dict[str, Any]) -> None:
+        nonlocal changed
+        for target in node.get("on_error") or []:
+            state = state_map.get(target)
+            if state is not None and state.get("status") == "pending" and not state.get("triggered"):
+                state["triggered"] = True
+                state["gated"] = False
+                changed = True
 
-        deps = node.get("depends_on") or []
-        dep_states = [state_map.get(dep) or {"status": "pending"} for dep in deps]
-        if any(dep.get("status") in ("failed", "cancelled", "blocked") for dep in dep_states):
-            state["status"] = "blocked"
-            state["error"] = "上游节点失败"
-            changed = True
-            continue
-        if not all(dep.get("status") in ("success", "partial") for dep in dep_states):
-            continue
+    # 已失败的节点先把错误分支放出来（on_batch_terminal 之后也走这里）
+    for node in all_nodes:
+        state = state_map.get(node["id"]) or {}
+        if state.get("status") in ("failed", "cancelled"):
+            trigger_error_branches(node)
 
-        task = db.get(Task, node.get("task_id") or -1)
-        if task is None:
-            state["status"] = "failed"
-            state["error"] = "任务不存在"
-            changed = True
-            continue
+    for _round in range(len(nodes) + 2):
+        changed_before = changed
+        progressed = False
 
-        try:
-            input_spec = _input_spec(db, node, node_map, state_map)
-            batch = create_batch(
-                db,
-                task,
-                trigger_kind="workflow",
-                params_override=node.get("params_override") or None,
-                workflow_run_id=run.id,
-                input_spec=input_spec,
-            )
-            state["batch_id"] = batch.id
-            state["status"] = "running"
-            state["started_at"] = datetime.now().isoformat(timespec="seconds")
-            state["finished_at"] = None
-            state["attempts"] = int(state.get("attempts") or 0) + 1
-            state["error"] = None
-            state.pop("records", None)
-            changed = True
+        for node in nodes:
+            state = state_map.get(node["id"])
+            if state is None or state.get("status") != "pending":
+                continue
 
-            if batch.status == "splitting" and storage is not None and session_factory is not None:
-                split_batch_task(batch.id, storage, session_factory)
-        except Exception as exc:  # noqa: BLE001 - 单节点失败不应中断其他分支
-            logger.exception("工作流节点 %s 派发失败", node["id"])
-            state["status"] = "failed"
-            state["error"] = str(exc)
-            changed = True
+            triggered = bool(state.get("triggered"))
+            if node["id"] in gated and not triggered:
+                state["gated"] = True
+                continue
+
+            deps = node.get("depends_on") or []
+            dep_states = [state_map.get(dep) or {"status": "pending"} for dep in deps]
+            if not triggered:
+                if any(dep.get("status") in ("failed", "cancelled", "blocked") for dep in dep_states):
+                    state["status"] = "blocked"
+                    state["error"] = "上游节点失败"
+                    state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                    changed = True
+                    progressed = True
+                    continue
+                if not all(dep.get("status") in ("success", "partial") for dep in dep_states):
+                    continue
+
+            task = db.get(Task, node.get("task_id") or -1)
+            if task is None:
+                state["status"] = "failed"
+                state["error"] = "任务不存在"
+                state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                trigger_error_branches(node)
+                changed = True
+                progressed = True
+                continue
+
+            try:
+                input_spec = _input_spec(db, node, node_map, state_map)
+                batch = create_batch(
+                    db,
+                    task,
+                    trigger_kind="workflow",
+                    params_override=node.get("params_override") or None,
+                    workflow_run_id=run.id,
+                    input_spec=input_spec,
+                )
+                state["batch_id"] = batch.id
+                state["status"] = "running"
+                state["started_at"] = datetime.now().isoformat(timespec="seconds")
+                state["finished_at"] = None
+                state["attempts"] = int(state.get("attempts") or 0) + 1
+                state["error"] = None
+                state.pop("records", None)
+                changed = True
+                progressed = True
+
+                if batch.status == "splitting" and storage is not None and session_factory is not None:
+                    split_batch_task(batch.id, storage, session_factory)
+            except Exception as exc:  # noqa: BLE001 - 单节点失败不应中断其他分支
+                logger.exception("工作流节点 %s 派发失败", node["id"])
+                state["status"] = "failed"
+                state["error"] = str(exc)
+                state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                trigger_error_branches(node)
+                changed = True
+                progressed = True
+
+        if not progressed and changed == changed_before:
+            break
 
     if changed:
         _save_node_state(run, state_map)
@@ -360,8 +404,16 @@ def _finalize_if_done(db: Session, run: WorkflowRun) -> None:
     if not states:
         return
     statuses = [state.get("status") for state in states.values()]
-    if any(status in ("pending", "running") for status in statuses):
+    if any(status == "running" for status in statuses):
         return
+    if any(status == "pending" for status in statuses):
+        # 没有运行中的节点，剩下的 pending 只可能是未被触发的错误分支或不可达节点
+        for state in states.values():
+            if state.get("status") == "pending":
+                state["status"] = "skipped"
+        _save_node_state(run, states)
+        db.commit()
+        statuses = [state.get("status") for state in states.values()]
 
     if any(status in ("failed", "blocked") for status in statuses):
         status = "failed"

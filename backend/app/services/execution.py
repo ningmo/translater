@@ -52,6 +52,7 @@ def create_batch(
     params_override: dict[str, Any] | None = None,
     workflow_run_id: int | None = None,
     input_spec: dict[str, Any] | None = None,
+    replay_of_id: int | None = None,
 ) -> Batch:
     if task.data_source_id is None:
         raise ExecutionError("任务尚未配置存储数据源")
@@ -68,6 +69,7 @@ def create_batch(
     batch = Batch(
         task_id=task.id,
         workflow_run_id=workflow_run_id,
+        replay_of_id=replay_of_id,
         trigger_kind=trigger_kind,
         status="running" if is_transform else "splitting",
         params_snapshot=params,
@@ -89,6 +91,23 @@ def create_batch(
     db.refresh(batch)
     publish_batch_status(batch.id, batch.status)
     return batch
+
+
+def replay_batch(db: Session, batch: Batch) -> Batch:
+    """按批次原始参数重新创建批次；转换任务复用原来的上游批次作为输入。"""
+    if batch.status not in TERMINAL_STATUSES:
+        raise ExecutionError(f"批次当前状态为 {batch.status}，只有已结束的批次可以回放")
+    task = db.get(Task, batch.task_id)
+    if task is None:
+        raise ExecutionError("任务不存在")
+    return create_batch(
+        db,
+        task,
+        trigger_kind="replay",
+        params_override=dict(batch.params_snapshot or {}),
+        input_spec=dict(batch.input_spec or {}) or None,
+        replay_of_id=batch.id,
+    )
 
 
 def pause_batch(db: Session, batch: Batch) -> Batch:

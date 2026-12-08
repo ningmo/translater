@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     # 批次拆分超时秒数，超过后批次标记失败
     split_stale_seconds: int = 600
 
+    # 是否启动进程内调度线程（测试环境可关闭）
+    scheduler_enabled: bool = True
+
     # 数据源密钥加密（Fernet key）
     secret_key: str = ""
 

@@ -64,7 +64,7 @@
       <div class="section-title">节点（按依赖顺序执行）</div>
       <div v-for="(node, index) in form.nodes" :key="node.id" class="wf-node-row">
         <span class="mono wf-node-id">{{ node.id }}</span>
-        <el-select v-model="node.task_id" placeholder="选择任务" style="width: 240px">
+        <el-select v-model="node.task_id" placeholder="选择任务" style="width: 190px">
           <el-option
             v-for="task in tasks"
             :key="task.id"
@@ -72,8 +72,16 @@
             :value="task.id"
           />
         </el-select>
-        <el-input v-model="node.alias" placeholder="别名" style="width: 120px" />
-        <el-select v-model="node.depends_on" multiple placeholder="上游节点" style="flex: 1">
+        <el-input v-model="node.alias" placeholder="别名" style="width: 80px" />
+        <el-select v-model="node.depends_on" multiple placeholder="上游节点" style="flex: 1; min-width: 90px">
+          <el-option
+            v-for="other in form.nodes.filter((item) => item.id !== node.id)"
+            :key="other.id"
+            :label="other.alias ? `${other.id} · ${other.alias}` : other.id"
+            :value="other.id"
+          />
+        </el-select>
+        <el-select v-model="node.on_error" multiple placeholder="错误分支" style="width: 110px">
           <el-option
             v-for="other in form.nodes.filter((item) => item.id !== node.id)"
             :key="other.id"
@@ -148,7 +156,10 @@
         </div>
       </div>
 
-      <div class="wf-run-list">
+      <div class="section-title" style="margin-top: 8px">执行时间线</div>
+      <Gantt :rows="runTimelineRows" :start="runTimelineStart" :end="runTimelineEnd" />
+
+      <div class="wf-run-list" style="margin-top: 12px">
         <div v-for="node in runDetail.nodes" :key="node.id" class="wf-run-node">
           <el-tag size="small" :type="STATUS_TYPES[node.status] || 'info'" effect="plain" class="wf-status">
             {{ STATUS_LABELS[node.status] || node.status }}
@@ -181,6 +192,7 @@
 import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, formatTime, STATUS_LABELS, STATUS_TYPES } from '../api'
+import Gantt from '../components/Gantt.vue'
 
 const items = ref([])
 const tasks = ref([])
@@ -199,6 +211,9 @@ const currentWorkflow = ref(null)
 
 const runVisible = ref(false)
 const runDetail = ref(null)
+const runTimelineRows = ref([])
+const runTimelineStart = ref(null)
+const runTimelineEnd = ref(null)
 const retrying = ref(false)
 let runTimer = null
 
@@ -238,6 +253,7 @@ function openEdit(row) {
       task_id: node.task_id,
       alias: node.alias || '',
       depends_on: [...(node.depends_on || [])],
+      on_error: [...(node.on_error || [])],
       params_override: node.params_override || {},
     })),
   })
@@ -248,7 +264,7 @@ function addNode() {
   let index = form.nodes.length + 1
   const used = new Set(form.nodes.map((node) => node.id))
   while (used.has(`n${index}`)) index += 1
-  form.nodes.push({ id: `n${index}`, task_id: null, alias: '', depends_on: [], params_override: {} })
+  form.nodes.push({ id: `n${index}`, task_id: null, alias: '', depends_on: [], on_error: [], params_override: {} })
 }
 
 function removeNode(index) {
@@ -269,6 +285,7 @@ async function save() {
       task_id: node.task_id,
       alias: node.alias || null,
       depends_on: node.depends_on,
+      on_error: node.on_error || [],
       params_override: node.params_override || {},
     })),
   }
@@ -324,7 +341,19 @@ async function refreshRuns() {
 async function openRun(run) {
   runVisible.value = true
   runDetail.value = await api.workflows.getRun(run.id)
+  await loadRunTimeline(run.id)
   startRunTimer()
+}
+
+async function loadRunTimeline(id) {
+  try {
+    const data = await api.workflows.runTimeline(id)
+    runTimelineRows.value = data.rows || []
+    runTimelineStart.value = data.start
+    runTimelineEnd.value = data.end
+  } catch {
+    runTimelineRows.value = []
+  }
 }
 
 function startRunTimer() {
@@ -332,6 +361,7 @@ function startRunTimer() {
   runTimer = setInterval(async () => {
     if (!runVisible.value || !runDetail.value) return
     runDetail.value = await api.workflows.getRun(runDetail.value.id)
+    await loadRunTimeline(runDetail.value.id)
     if (!['running', 'pending'].includes(runDetail.value.status)) stopRunTimer()
   }, 2500)
 }
@@ -368,9 +398,11 @@ onBeforeUnmount(stopRunTimer)
 <style scoped>
 .wf-node-row {
   display: flex;
-  gap: 8px;
+  flex-wrap: nowrap;
+  gap: 6px;
   align-items: center;
   margin-bottom: 10px;
+  overflow-x: auto;
 }
 .wf-node-id {
   width: 46px;

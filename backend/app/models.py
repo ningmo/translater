@@ -198,6 +198,7 @@ class Batch(TimestampMixin, Base):
     workflow_run_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("workflow_run.id", ondelete="SET NULL")
     )
+    replay_of_id: Mapped[Optional[int]] = mapped_column(ForeignKey("batch.id", ondelete="SET NULL"))
     trigger_kind: Mapped[str] = mapped_column(String(16), default="manual", nullable=False)
     status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
     params_snapshot: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)

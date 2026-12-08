@@ -217,6 +217,7 @@ class BatchOut(BaseModel):
     task_name: str | None = None
     status: str
     trigger_kind: str
+    replay_of_id: int | None = None
     params_snapshot: dict[str, Any] = Field(default_factory=dict)
     total_shards: int = 0
     done_shards: int = 0
@@ -255,6 +256,26 @@ class ShardOut(BaseModel):
 
 class BatchDetail(BatchOut):
     shards: list[ShardOut] = Field(default_factory=list)
+
+
+class TimelineRow(BaseModel):
+    key: str
+    label: str
+    sublabel: str | None = None
+    status: str
+    start: datetime | None = None
+    end: datetime | None = None
+    records: int = 0
+    batch_id: int | None = None
+    shard_id: int | None = None
+
+
+class TimelineOut(BaseModel):
+    batch_id: int | None = None
+    run_id: int | None = None
+    start: datetime | None = None
+    end: datetime | None = None
+    rows: list[TimelineRow] = Field(default_factory=list)
 
 
 class AttemptOut(BaseModel):
@@ -357,6 +378,7 @@ class WorkflowNode(BaseModel):
     task_id: int
     alias: str | None = None
     depends_on: list[str] = Field(default_factory=list)
+    on_error: list[str] = Field(default_factory=list)
     params_override: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -411,6 +433,7 @@ class WorkflowNodeRun(BaseModel):
     task_name: str | None = None
     alias: str | None = None
     status: str = "pending"
+    on_error: list[str] = Field(default_factory=list)
     batch_id: int | None = None
     attempts: int = 0
     records: int = 0
