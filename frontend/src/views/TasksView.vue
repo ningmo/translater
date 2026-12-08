@@ -52,10 +52,11 @@
       <el-table-column label="创建时间" width="160">
         <template #default="{ row }">{{ formatTime(row.created_at) }}</template>
       </el-table-column>
-      <el-table-column label="操作" width="220" fixed="right">
+      <el-table-column label="操作" width="280" fixed="right">
         <template #default="{ row }">
           <el-button link type="primary" @click="runTask(row)">运行</el-button>
           <el-button link @click="openPreview(row)">试运行</el-button>
+          <el-button link @click="openBackfill(row)">回填</el-button>
           <el-button link @click="goBatches(row)">批次</el-button>
           <el-button link type="danger" @click="removeTask(row)">删除</el-button>
         </template>
@@ -227,6 +228,45 @@
     </template>
   </el-dialog>
 
+  <el-dialog v-model="backfillVisible" title="按日期回填" width="520px">
+    <el-form label-width="92px">
+      <el-form-item label="任务">
+        <el-input :model-value="backfillTask?.name" disabled />
+      </el-form-item>
+      <el-form-item label="日期区间">
+        <el-date-picker
+          v-model="backfillForm.range"
+          type="daterange"
+          value-format="YYYY-MM-DD"
+          start-placeholder="开始日期"
+          end-placeholder="结束日期"
+          style="width: 100%"
+        />
+      </el-form-item>
+      <el-form-item label="步长">
+        <el-input-number v-model="backfillForm.step_days" :min="1" :max="31" />
+        <span class="muted" style="margin-left: 8px">天</span>
+      </el-form-item>
+      <el-form-item label="日期参数">
+        <el-select v-model="backfillForm.param_name" style="width: 100%">
+          <el-option
+            v-for="param in backfillParams"
+            :key="param.name"
+            :label="`${param.name}（${param.type}）`"
+            :value="param.name"
+          />
+        </el-select>
+        <div class="muted" style="margin-top: 4px">
+          每个日期生成一个批次，并把这个日期写入所选参数（格式 YYYY-MM-DD）
+        </div>
+      </el-form-item>
+    </el-form>
+    <template #footer>
+      <el-button @click="backfillVisible = false">取消</el-button>
+      <el-button type="primary" :loading="backfilling" @click="submitBackfill">开始回填</el-button>
+    </template>
+  </el-dialog>
+
   <el-dialog v-model="previewVisible" title="试运行预览" width="820px">
     <div v-loading="previewLoading">
       <template v-if="previewData">
@@ -309,11 +349,21 @@ const previewVisible = ref(false)
 const previewLoading = ref(false)
 const previewData = ref(null)
 
+const backfillVisible = ref(false)
+const backfilling = ref(false)
+const backfillTask = ref(null)
+const backfillForm = reactive({ range: [], step_days: 1, param_name: '' })
+
 const selectedPackage = computed(() => packages.value.find((pkg) => pkg.id === form.package_id) || null)
 
 const splittableParams = computed(() =>
   (selectedPackage.value?.params || []).filter((param) => param.splittable),
 )
+
+const backfillParams = computed(() => {
+  const pkg = packages.value.find((item) => item.id === backfillTask.value?.package_id)
+  return pkg?.params || []
+})
 
 const previewColumns = computed(() => {
   const records = previewData.value?.records || []
@@ -469,6 +519,42 @@ async function runTask(row) {
 
 function goBatches(row) {
   router.push({ path: '/batches', query: { task_id: row.id } })
+}
+
+function openBackfill(row) {
+  backfillTask.value = row
+  const params = (packages.value.find((item) => item.id === row.package_id)?.params) || []
+  const preferred =
+    params.find((param) => param.name === 'date' || param.name.endsWith('_date')) ||
+    params.find((param) => param.name === 'keyword') ||
+    params[0]
+  backfillForm.range = []
+  backfillForm.step_days = 1
+  backfillForm.param_name = preferred?.name || ''
+  backfillVisible.value = true
+}
+
+async function submitBackfill() {
+  if (!backfillForm.range || backfillForm.range.length !== 2) {
+    return ElMessage.warning('请选择日期区间')
+  }
+  if (!backfillForm.param_name) {
+    return ElMessage.warning('请选择日期参数')
+  }
+  backfilling.value = true
+  try {
+    const result = await api.tasks.backfill(backfillTask.value.id, {
+      date_from: backfillForm.range[0],
+      date_to: backfillForm.range[1],
+      step_days: backfillForm.step_days,
+      param_name: backfillForm.param_name,
+    })
+    backfillVisible.value = false
+    ElMessage.success(`已创建 ${result.total_batches} 个回填批次`)
+    router.push({ path: '/batches', query: { task_id: backfillTask.value.id } })
+  } finally {
+    backfilling.value = false
+  }
 }
 
 async function openPreview(row) {

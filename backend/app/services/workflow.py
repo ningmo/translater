@@ -175,6 +175,7 @@ def start_workflow_run(
             "attempts": 0,
             "records": 0,
             "error": None,
+            "outputs": {},
             "started_at": None,
             "finished_at": None,
         }
@@ -219,6 +220,13 @@ def on_batch_terminal(
     state = states[matched]
     state["status"] = _BATCH_TO_NODE.get(batch.status, "failed")
     state["records"] = batch.record_count
+    task = db.get(Task, batch.task_id)
+    state["outputs"] = {
+        "batch_id": batch.id,
+        "rows": batch.record_count,
+        "table": (task.target_table if task else None),
+        "data_source_id": (task.data_source_id if task else None),
+    }
     state["finished_at"] = datetime.now().isoformat(timespec="seconds")
     state["error"] = batch.error
     _save_node_state(run, states)
@@ -332,11 +340,12 @@ def _dispatch_ready(
 
             try:
                 input_spec = _input_spec(db, node, node_map, state_map)
+                params_override = _render_params(node.get("params_override") or {}, state_map)
                 batch = create_batch(
                     db,
                     task,
                     trigger_kind="workflow",
-                    params_override=node.get("params_override") or None,
+                    params_override=params_override or None,
                     workflow_run_id=run.id,
                     input_spec=input_spec,
                 )
@@ -369,6 +378,26 @@ def _dispatch_ready(
         db.commit()
 
     _finalize_if_done(db, run)
+
+
+def _render_params(value: Any, state_map: dict[str, dict[str, Any]]) -> Any:
+    """把 `${节点.字段}` 替换成上游节点的输出变量。"""
+    import re
+
+    if isinstance(value, str):
+        def replacer(match: "re.Match[str]") -> str:
+            node_id, key = match.group(1), match.group(2)
+            outputs = (state_map.get(node_id) or {}).get("outputs") or {}
+            if key in outputs:
+                return str(outputs[key])
+            return match.group(0)
+
+        return re.sub(r"\$\{([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\}", replacer, value)
+    if isinstance(value, dict):
+        return {key: _render_params(item, state_map) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_render_params(item, state_map) for item in value]
+    return value
 
 
 def _input_spec(

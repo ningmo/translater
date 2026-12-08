@@ -57,6 +57,8 @@ export const api = {
     remove: (id) => http.delete(`/tasks/${id}`),
     run: (id, data) => http.post(`/tasks/${id}/run`, data || {}),
     preview: (id, data) => http.post(`/tasks/${id}/preview`, data),
+    backfill: (id, data) => http.post(`/tasks/${id}/backfill`, data),
+    backfills: (id) => http.get(`/tasks/${id}/backfills`),
     batches: (id, params) => http.get(`/tasks/${id}/batches`, { params }),
   },
   // 批次
@@ -94,6 +96,13 @@ export const api = {
     getRun: (id) => http.get(`/workflow-runs/${id}`),
     runTimeline: (id) => http.get(`/workflow-runs/${id}/timeline`),
     retryFailed: (id) => http.post(`/workflow-runs/${id}/retry-failed`),
+  },
+  triggers: {
+    list: () => http.get('/triggers'),
+    create: (data) => http.post('/triggers', data),
+    update: (id, data) => http.patch(`/triggers/${id}`, data),
+    remove: (id) => http.delete(`/triggers/${id}`),
+    fire: (id) => http.post(`/triggers/${id}/fire`),
   },
   schedules: {
     list: (params) => http.get('/schedules', { params }),

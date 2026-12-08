@@ -53,6 +53,7 @@ def create_batch(
     workflow_run_id: int | None = None,
     input_spec: dict[str, Any] | None = None,
     replay_of_id: int | None = None,
+    backfill_id: int | None = None,
 ) -> Batch:
     if task.data_source_id is None:
         raise ExecutionError("任务尚未配置存储数据源")
@@ -70,6 +71,7 @@ def create_batch(
         task_id=task.id,
         workflow_run_id=workflow_run_id,
         replay_of_id=replay_of_id,
+        backfill_id=backfill_id,
         trigger_kind=trigger_kind,
         status="running" if is_transform else "splitting",
         params_snapshot=params,

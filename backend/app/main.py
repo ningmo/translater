@@ -21,6 +21,7 @@ from .api import (
     metrics,
     notifications,
     tasks,
+    triggers,
     workers,
     workflows,
 )
@@ -59,6 +60,9 @@ async def require_api_token(request: Request, call_next):
     """配置 COLLECTOR_AUTH_TOKEN 后，/api/* 需要 X-API-Token 或 Bearer 令牌。"""
     token = settings.auth_token.strip()
     path = request.url.path
+    # Webhook 用触发器自己的 token 鉴权，不需要平台访问令牌
+    if path.startswith(f"{settings.api_prefix}/hooks/"):
+        return await call_next(request)
     if token and path.startswith(settings.api_prefix) and path != f"{settings.api_prefix}/health":
         provided = request.headers.get("X-API-Token") or ""
         if not provided:
@@ -92,6 +96,8 @@ for router in (
     workflows.router,
     workflows.runs_router,
     notifications.router,
+    triggers.router,
+    triggers.hooks_router,
 ):
 
     app.include_router(router, prefix=settings.api_prefix)

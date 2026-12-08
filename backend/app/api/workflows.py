@@ -85,6 +85,7 @@ def _run_detail(db: Session, run: WorkflowRun) -> WorkflowRunDetail:
                 alias=node.get("alias"),
                 status=state.get("status") or "pending",
                 on_error=node.get("on_error") or [],
+                outputs=state.get("outputs") or {},
                 batch_id=state.get("batch_id"),
                 attempts=int(state.get("attempts") or 0),
                 records=int(state.get("records") or 0),

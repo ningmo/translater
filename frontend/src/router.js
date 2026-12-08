@@ -14,6 +14,7 @@ const routes = [
       { path: 'groups', component: () => import('./views/GroupsView.vue'), meta: { title: '分组' } },
       { path: 'workflows', component: () => import('./views/WorkflowsView.vue'), meta: { title: '工作流' } },
       { path: 'schedules', component: () => import('./views/SchedulesView.vue'), meta: { title: '定时调度' } },
+      { path: 'triggers', component: () => import('./views/TriggersView.vue'), meta: { title: '触发器' } },
       { path: 'notifications', component: () => import('./views/NotificationsView.vue'), meta: { title: '告警' } },
       { path: 'workers', component: () => import('./views/WorkersView.vue'), meta: { title: 'Worker' } },
     ],

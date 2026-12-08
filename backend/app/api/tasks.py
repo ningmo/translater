@@ -9,8 +9,10 @@ from sqlalchemy.orm import Session
 from collector_core.datasource import normalize_table_name
 
 from ..db import SessionLocal, get_db
-from ..models import Batch, DataSource, Task, TaskGroup, TaskPackage
+from ..models import Backfill, Batch, DataSource, Task, TaskGroup, TaskPackage
 from ..schemas import (
+    BackfillOut,
+    BackfillRequest,
     BatchList,
     BatchOut,
     PreviewOut,
@@ -21,6 +23,7 @@ from ..schemas import (
     TaskOut,
     TaskUpdate,
 )
+from ..services.backfill import create_backfill, split_backfill_batches
 from ..services.execution import ExecutionError, create_batch
 from ..services.serialize import batch_out
 from ..services.splitting import split_batch_task
@@ -196,6 +199,79 @@ def run_task(
     factory = getattr(request.app.state, "session_factory", SessionLocal)
     background_tasks.add_task(split_batch_task, batch.id, storage, factory)
     return batch_out(batch, task.name)
+
+
+@router.post("/{task_id}/backfill", response_model=BackfillOut, status_code=status.HTTP_201_CREATED)
+def backfill_task(
+    task_id: int,
+    payload: BackfillRequest,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    db: Session = Depends(get_db),
+    storage: Storage = Depends(get_storage_dep),
+) -> BackfillOut:
+    task = _get_task(db, task_id)
+    try:
+        backfill, batches = create_backfill(
+            db,
+            task,
+            param_name=payload.param_name,
+            date_from=payload.date_from,
+            date_to=payload.date_to,
+            step_days=payload.step_days,
+        )
+    except ExecutionError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+
+    factory = getattr(request.app.state, "session_factory", SessionLocal)
+    background_tasks.add_task(
+        split_backfill_batches, [batch.id for batch in batches], storage, factory
+    )
+    return BackfillOut(
+        id=backfill.id,
+        task_id=backfill.task_id,
+        param_name=backfill.param_name,
+        date_from=backfill.date_from,
+        date_to=backfill.date_to,
+        step_days=backfill.step_days,
+        total_batches=backfill.total_batches,
+        batch_ids=[batch.id for batch in batches],
+        created_at=backfill.created_at,
+    )
+
+
+@router.get("/{task_id}/backfills", response_model=list[BackfillOut])
+def list_backfills(task_id: int, db: Session = Depends(get_db)) -> list[BackfillOut]:
+    _get_task(db, task_id)
+    backfills = db.scalars(
+        select(Backfill).where(Backfill.task_id == task_id).order_by(Backfill.id.desc())
+    ).all()
+    if not backfills:
+        return []
+
+    rows = db.execute(
+        select(Batch.id, Batch.backfill_id).where(
+            Batch.backfill_id.in_([item.id for item in backfills])
+        )
+    ).all()
+    grouped: dict[int, list[int]] = {}
+    for batch_id, backfill_id in rows:
+        grouped.setdefault(backfill_id, []).append(batch_id)
+
+    return [
+        BackfillOut(
+            id=item.id,
+            task_id=item.task_id,
+            param_name=item.param_name,
+            date_from=item.date_from,
+            date_to=item.date_to,
+            step_days=item.step_days,
+            total_batches=item.total_batches,
+            batch_ids=grouped.get(item.id, []),
+            created_at=item.created_at,
+        )
+        for item in backfills
+    ]
 
 
 @router.get("/{task_id}/batches", response_model=BatchList)

@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Optional
 
 from sqlalchemy import (
@@ -13,6 +13,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -199,6 +200,7 @@ class Batch(TimestampMixin, Base):
         ForeignKey("workflow_run.id", ondelete="SET NULL")
     )
     replay_of_id: Mapped[Optional[int]] = mapped_column(ForeignKey("batch.id", ondelete="SET NULL"))
+    backfill_id: Mapped[Optional[int]] = mapped_column(ForeignKey("backfill.id", ondelete="SET NULL"))
     trigger_kind: Mapped[str] = mapped_column(String(16), default="manual", nullable=False)
     status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
     params_snapshot: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
@@ -318,3 +320,51 @@ class Notification(TimestampMixin, Base):
     channel: Mapped[str] = mapped_column(String(32), default="webhook", nullable=False)
     delivered: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     error: Mapped[Optional[str]] = mapped_column(Text)
+
+
+# --------------------------------------------------------------------------- 回填
+
+
+class Backfill(TimestampMixin, Base):
+    __tablename__ = "backfill"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    task_id: Mapped[int] = mapped_column(
+        ForeignKey("task.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    param_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    date_from: Mapped[date] = mapped_column(Date, nullable=False)
+    date_to: Mapped[date] = mapped_column(Date, nullable=False)
+    step_days: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    total_batches: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error: Mapped[Optional[str]] = mapped_column(Text)
+
+
+# --------------------------------------------------------------------------- 事件触发器
+
+
+class Trigger(TimestampMixin, Base):
+    __tablename__ = "trigger"
+    __table_args__ = (
+        CheckConstraint(
+            "task_id IS NOT NULL OR workflow_id IS NOT NULL",
+            name="ck_trigger_target",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    task_id: Mapped[Optional[int]] = mapped_column(ForeignKey("task.id", ondelete="CASCADE"))
+    workflow_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("workflow.id", ondelete="CASCADE")
+    )
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # webhook | file
+    token: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    directory: Mapped[Optional[str]] = mapped_column(String(512))
+    pattern: Mapped[str] = mapped_column(String(128), default="*", nullable=False)
+    param_name: Mapped[str] = mapped_column(String(64), default="file_path", nullable=False)
+    params: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+    seen_files: Mapped[list[str]] = mapped_column(JSONType, default=list, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    last_fired_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    last_status: Mapped[Optional[str]] = mapped_column(String(255))

@@ -169,6 +169,9 @@
           <span class="muted">
             <template v-if="node.depends_on.length">依赖 {{ node.depends_on.join(', ') }} · </template>
             批次 #{{ node.batch_id || '-' }} · 尝试 {{ node.attempts }} · 记录 {{ node.records }}
+            <template v-if="node.outputs && node.outputs.rows !== undefined">
+              · 输出 {{ node.outputs.rows }} 条<template v-if="node.outputs.table">（{{ node.outputs.table }}）</template>
+            </template>
           </span>
           <span v-if="node.error" class="wf-error">{{ node.error }}</span>
         </div>

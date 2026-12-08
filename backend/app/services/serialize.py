@@ -18,6 +18,7 @@ def batch_out(batch: Batch, task_name: str | None = None) -> BatchOut:
         status=batch.status,
         trigger_kind=batch.trigger_kind,
         replay_of_id=batch.replay_of_id,
+        backfill_id=batch.backfill_id,
         params_snapshot=batch.params_snapshot or {},
         total_shards=batch.total_shards,
         done_shards=batch.done_shards,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -218,6 +218,7 @@ class BatchOut(BaseModel):
     status: str
     trigger_kind: str
     replay_of_id: int | None = None
+    backfill_id: int | None = None
     params_snapshot: dict[str, Any] = Field(default_factory=dict)
     total_shards: int = 0
     done_shards: int = 0
@@ -256,6 +257,71 @@ class ShardOut(BaseModel):
 
 class BatchDetail(BatchOut):
     shards: list[ShardOut] = Field(default_factory=list)
+
+
+class BackfillRequest(BaseModel):
+    date_from: date
+    date_to: date
+    step_days: int = Field(default=1, ge=1, le=31)
+    param_name: str = Field(default="date", min_length=1, max_length=64)
+
+
+class BackfillOut(BaseModel):
+    id: int
+    task_id: int
+    param_name: str
+    date_from: date
+    date_to: date
+    step_days: int
+    total_batches: int
+    batch_ids: list[int] = Field(default_factory=list)
+    created_at: datetime
+
+
+class TriggerCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    task_id: int | None = None
+    workflow_id: int | None = None
+    kind: Literal["webhook", "file"]
+    directory: str | None = None
+    pattern: str = "*"
+    param_name: str = "file_path"
+    params: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+
+
+class TriggerUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    directory: str | None = None
+    pattern: str | None = None
+    param_name: str | None = None
+    params: dict[str, Any] | None = None
+    enabled: bool | None = None
+
+
+class TriggerOut(BaseModel):
+    id: int
+    name: str
+    task_id: int | None = None
+    workflow_id: int | None = None
+    target_name: str | None = None
+    kind: str
+    token: str
+    webhook_url: str | None = None
+    directory: str | None = None
+    pattern: str = "*"
+    param_name: str = "file_path"
+    params: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+    last_fired_at: datetime | None = None
+    last_status: str | None = None
+    created_at: datetime
+
+
+class HookFireResult(BaseModel):
+    ok: bool = True
+    batch_id: int | None = None
+    run_id: int | None = None
 
 
 class TimelineRow(BaseModel):
@@ -434,6 +500,7 @@ class WorkflowNodeRun(BaseModel):
     alias: str | None = None
     status: str = "pending"
     on_error: list[str] = Field(default_factory=list)
+    outputs: dict[str, Any] = Field(default_factory=dict)
     batch_id: int | None = None
     attempts: int = 0
     records: int = 0

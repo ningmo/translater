@@ -207,6 +207,7 @@ class _Scheduler(threading.Thread):
         self.storage = storage
         self._stop = threading.Event()
         self._last_alert_scan = 0.0
+        self._last_file_scan = 0.0
 
     def run(self) -> None:
         logger.info("调度线程已启动")
@@ -221,6 +222,11 @@ class _Scheduler(threading.Thread):
                     from .alerts import scan_stalled_batches
 
                     scan_stalled_batches(db)
+                if now - self._last_file_scan > 10:
+                    self._last_file_scan = now
+                    from .triggers import scan_file_triggers
+
+                    scan_file_triggers(db, self.storage, self.session_factory)
             except Exception:  # noqa: BLE001
                 logger.exception("调度扫描异常")
                 try:

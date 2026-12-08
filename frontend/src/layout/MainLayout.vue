@@ -48,7 +48,7 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRoute } from 'vue-router'
-import { Bell, Coin, Connection, Cpu, Files, FolderOpened, Key, List, Share, Timer } from '@element-plus/icons-vue'
+import { Bell, Coin, Connection, Cpu, Files, FolderOpened, Key, Link, List, Share, Timer } from '@element-plus/icons-vue'
 import { api } from '../api'
 
 const route = useRoute()
@@ -74,6 +74,7 @@ const items = [
   { path: '/batches', label: '批次记录', icon: Coin },
   { path: '/workflows', label: '工作流', icon: Share },
   { path: '/schedules', label: '定时调度', icon: Timer },
+  { path: '/triggers', label: '触发器', icon: Link },
   { path: '/notifications', label: '告警', icon: Bell },
   { path: '/packages', label: '任务包', icon: Files },
   { path: '/datasources', label: '数据源', icon: Connection },
