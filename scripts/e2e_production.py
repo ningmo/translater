@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -120,7 +121,7 @@ def check_preview(api: Api, batch: dict, expected: int, label: str) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--api", default="http://127.0.0.1:8000")
-    parser.add_argument("--token", default="prod-token-2026")
+    parser.add_argument("--token", default=os.environ.get("COLLECTOR_AUTH_TOKEN", "dev-token-change-me"))
     parser.add_argument("--mock", default="http://host.docker.internal:8899")
     parser.add_argument("--pg-host", default="postgres")
     parser.add_argument("--ch-host", default="clickhouse")
