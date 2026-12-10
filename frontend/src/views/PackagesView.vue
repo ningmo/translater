@@ -49,11 +49,38 @@
           <span class="mono">{{ (row.output?.primary_key || []).join(', ') || '-' }}</span>
         </template>
       </el-table-column>
+      <el-table-column label="审批" width="120">
+        <template #default="{ row }">
+          <el-tag
+            size="small"
+            :type="row.status === 'approved' ? 'success' : row.status === 'rejected' ? 'danger' : 'warning'"
+            effect="plain"
+          >
+            {{ row.status === 'approved' ? '已通过' : row.status === 'rejected' ? '已拒绝' : '待审批' }}
+          </el-tag>
+        </template>
+      </el-table-column>
       <el-table-column label="上传时间" width="160">
         <template #default="{ row }">{{ formatTime(row.created_at) }}</template>
       </el-table-column>
       <el-table-column label="操作" width="150" fixed="right">
         <template #default="{ row }">
+          <el-button
+            v-if="row.status !== 'approved'"
+            link
+            type="success"
+            @click="approve(row)"
+          >
+            通过
+          </el-button>
+          <el-button
+            v-if="row.status !== 'rejected'"
+            link
+            type="warning"
+            @click="reject(row)"
+          >
+            拒绝
+          </el-button>
           <el-button link type="primary" @click="download(row)">下载</el-button>
           <el-button link type="danger" @click="remove(row)">删除</el-button>
         </template>
@@ -95,6 +122,18 @@ async function handleUpload({ file }) {
 
 function download(row) {
   window.open(api.packages.downloadUrl(row.id), '_blank')
+}
+
+async function approve(row) {
+  await api.packages.approve(row.id)
+  ElMessage.success('已通过审批')
+  await load()
+}
+
+async function reject(row) {
+  await api.packages.reject(row.id)
+  ElMessage.success('已拒绝')
+  await load()
 }
 
 async function remove(row) {

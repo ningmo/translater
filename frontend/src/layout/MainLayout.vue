@@ -31,10 +31,14 @@
             {{ onlineWorkers }} 个 Worker 在线
           </el-tag>
           <el-tag v-else type="danger" effect="plain">无 Worker 在线</el-tag>
-          <el-button link @click="setToken">
+          <el-button v-if="!user" link @click="setToken">
             <el-icon><Key /></el-icon>
             <span style="margin-left: 4px">{{ hasToken ? '已设置令牌' : '令牌' }}</span>
           </el-button>
+          <template v-else>
+            <el-tag effect="plain" size="small">{{ user.username }} · {{ user.role }}</el-tag>
+            <el-button link @click="logout">退出</el-button>
+          </template>
         </div>
       </header>
       <section class="content">
@@ -45,10 +49,10 @@
 </template>
 
 <script setup>
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRoute } from 'vue-router'
-import { Bell, Coin, Connection, Cpu, Files, FolderOpened, Key, Link, List, Share, Timer } from '@element-plus/icons-vue'
+import { Bell, Coin, Connection, Cpu, Files, FolderOpened, Key, Link, List, Share, Timer, User as UserIcon } from '@element-plus/icons-vue'
 import { api } from '../api'
 
 const route = useRoute()
@@ -69,7 +73,9 @@ async function setToken() {
   setTimeout(() => location.reload(), 400)
 }
 
-const items = [
+const user = ref(JSON.parse(localStorage.getItem('collector_user') || 'null'))
+const items = computed(() => {
+  const base = [
   { path: '/tasks', label: '任务', icon: List },
   { path: '/batches', label: '批次记录', icon: Coin },
   { path: '/workflows', label: '工作流', icon: Share },
@@ -80,7 +86,19 @@ const items = [
   { path: '/datasources', label: '数据源', icon: Connection },
   { path: '/groups', label: '分组', icon: FolderOpened },
   { path: '/workers', label: 'Worker', icon: Cpu },
-]
+  ]
+  if (user.value?.role === 'admin') {
+    base.push({ path: '/users', label: '用户', icon: UserIcon })
+    base.push({ path: '/audit', label: '审计日志', icon: Files })
+  }
+  return base
+})
+
+function logout() {
+  localStorage.removeItem('collector_user_token')
+  localStorage.removeItem('collector_user')
+  location.href = '/login'
+}
 
 let timer = null
 async function refreshWorkers() {

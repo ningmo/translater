@@ -4,8 +4,10 @@ import { ElMessage } from 'element-plus'
 const http = axios.create({ baseURL: '/api', timeout: 180000 })
 
 http.interceptors.request.use((config) => {
+  const userToken = localStorage.getItem('collector_user_token')
+  if (userToken) config.headers.Authorization = `Bearer ${userToken}`
   const token = localStorage.getItem('collector_token')
-  if (token) config.headers['X-API-Token'] = token
+  if (!userToken && token) config.headers['X-API-Token'] = token
   return config
 })
 
@@ -14,7 +16,13 @@ http.interceptors.response.use(
   (error) => {
     const detail = error.response?.data?.detail
     let message
-    if (error.response?.status === 401) message = '未授权：请点击右上角「令牌」设置访问令牌'
+    const hadUserToken = Boolean(localStorage.getItem('collector_user_token'))
+    if (error.response?.status === 401 && hadUserToken && !location.pathname.startsWith('/login')) {
+      localStorage.removeItem('collector_user_token')
+      localStorage.removeItem('collector_user')
+      location.href = '/login'
+    }
+    if (error.response?.status === 401) message = '未授权：请登录或检查访问令牌'
     else if (typeof detail === 'string') message = detail
     else if (detail?.errors?.length) message = `${detail.message || '请求失败'}：${detail.errors.join('；')}`
     else if (detail?.message) message = detail.message
@@ -33,8 +41,23 @@ export const api = {
     remove: (id) => http.delete(`/groups/${id}`),
   },
   // 任务包
+  auth: {
+    login: (data) => http.post('/auth/login', data),
+    me: () => http.get('/auth/me'),
+  },
+  users: {
+    list: () => http.get('/users'),
+    create: (data) => http.post('/users', data),
+    update: (id, data) => http.patch(`/users/${id}`, data),
+    remove: (id) => http.delete(`/users/${id}`),
+  },
+  audit: {
+    list: (params) => http.get('/audit', { params }),
+  },
   packages: {
     list: (params) => http.get('/packages', { params }),
+    approve: (id) => http.post(`/packages/${id}/approve`),
+    reject: (id) => http.post(`/packages/${id}/reject`),
     inspect: (file) => uploadFile('/packages/inspect', file),
     upload: (file) => uploadFile('/packages', file),
     remove: (id) => http.delete(`/packages/${id}`),

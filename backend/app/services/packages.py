@@ -14,7 +14,8 @@ from sqlalchemy.orm import Session
 
 from collector_sdk.manifest import Manifest, ManifestError, load_manifest, parse_manifest
 
-from ..models import TaskPackage
+from ..config import settings
+from ..models import TaskPackage, utcnow
 from ..storage import Storage
 
 MAX_FILES = 2000
@@ -154,6 +155,7 @@ def import_package(
         key = f"packages/{manifest.name}/{manifest.version}/{checksum[:12]}.zip"
         file_uri = storage.save_file(zip_path, key)
 
+    auto_approved = not settings.rbac_enabled
     package = TaskPackage(
         name=manifest.name,
         version=manifest.version,
@@ -164,6 +166,9 @@ def import_package(
         file_uri=file_uri,
         file_size=file_size,
         checksum=checksum,
+        status="approved" if auto_approved else "pending",
+        approved_at=utcnow() if auto_approved else None,
+        approved_by="auto" if auto_approved else None,
     )
     db.add(package)
     db.commit()
@@ -195,6 +200,10 @@ def to_out(package: TaskPackage) -> dict[str, Any]:
         "params": summary.get("params", []),
         "limits": summary.get("limits", {}),
         "output": summary.get("output", {}),
+        "status": package.status,
+        "approved_at": package.approved_at,
+        "approved_by": package.approved_by,
+        "signature": package.signature,
         "created_at": package.created_at,
         "updated_at": package.updated_at,
     }

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import re
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -20,6 +21,49 @@ from .execution import cancel_batch, create_batch, pause_batch, resume_batch
 from .splitting import split_batch_task
 
 logger = logging.getLogger(__name__)
+
+_WHEN_RE = re.compile(
+    r"^\s*([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\s*(==|!=|>=|<=|>|<)\s*(.+?)\s*$"
+)
+
+
+def _eval_when(expression: str, state_map: dict[str, dict[str, Any]]) -> bool:
+    match = _WHEN_RE.match(expression or "")
+    if not match:
+        raise WorkflowError(f"条件格式错误：{expression}（示例 a.rows > 0）")
+    node_id, field, op, raw = match.groups()
+    outputs = (state_map.get(node_id) or {}).get("outputs") or {}
+    if field not in outputs:
+        return False
+    left = outputs[field]
+    raw = raw.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        right: Any = raw[1:-1]
+    else:
+        try:
+            right = float(raw)
+        except ValueError:
+            right = raw
+
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        left_value, right_value = float(left), float(right)
+    else:
+        left_value, right_value = str(left), str(right)
+
+    try:
+        if op == "==":
+            return left_value == right_value
+        if op == "!=":
+            return left_value != right_value
+        if op == ">":
+            return left_value > right_value
+        if op == ">=":
+            return left_value >= right_value
+        if op == "<":
+            return left_value < right_value
+        return left_value <= right_value
+    except TypeError:
+        return False
 
 TERMINAL_BATCH = {"success", "partial", "failed", "cancelled"}
 TERMINAL_NODE = {"success", "partial", "failed", "cancelled", "blocked", "skipped"}
@@ -91,6 +135,15 @@ def validate_dag(db: Session, dag: dict[str, Any] | None) -> list[str]:
                 errors.append(f"节点 {node_id} 的错误分支不能指向自己")
             elif target not in known:
                 errors.append(f"节点 {node_id} 的错误分支指向了不存在的节点 {target}")
+        condition = node.get("when")
+        if condition:
+            match = _WHEN_RE.match(condition)
+            if not match:
+                errors.append(f"节点 {node_id} 的条件格式错误：{condition}")
+            elif match.group(1) not in known:
+                errors.append(f"节点 {node_id} 的条件引用了不存在的节点 {match.group(1)}")
+            elif match.group(1) == node_id:
+                errors.append(f"节点 {node_id} 的条件不能引用自己")
 
     # 环检测
     if not errors:
@@ -327,8 +380,31 @@ def _dispatch_ready(
                     changed = True
                     progressed = True
                     continue
+                if any(dep.get("status") == "skipped" for dep in dep_states):
+                    state["status"] = "skipped"
+                    state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                    changed = True
+                    progressed = True
+                    continue
                 if not all(dep.get("status") in ("success", "partial") for dep in dep_states):
                     continue
+                if node.get("when"):
+                    try:
+                        condition_ok = _eval_when(node["when"], state_map)
+                    except WorkflowError as exc:
+                        state["status"] = "failed"
+                        state["error"] = str(exc)
+                        state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                        trigger_error_branches(node)
+                        changed = True
+                        progressed = True
+                        continue
+                    if not condition_ok:
+                        state["status"] = "skipped"
+                        state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                        changed = True
+                        progressed = True
+                        continue
 
             task = db.get(Task, node.get("task_id") or -1)
             if task is None:

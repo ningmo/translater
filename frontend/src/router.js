@@ -1,7 +1,9 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import MainLayout from './layout/MainLayout.vue'
+import LoginView from './views/LoginView.vue'
 
 const routes = [
+  { path: '/login', component: LoginView },
   {
     path: '/',
     component: MainLayout,
@@ -16,6 +18,8 @@ const routes = [
       { path: 'schedules', component: () => import('./views/SchedulesView.vue'), meta: { title: '定时调度' } },
       { path: 'triggers', component: () => import('./views/TriggersView.vue'), meta: { title: '触发器' } },
       { path: 'notifications', component: () => import('./views/NotificationsView.vue'), meta: { title: '告警' } },
+      { path: 'users', component: () => import('./views/UsersView.vue'), meta: { title: '用户' } },
+      { path: 'audit', component: () => import('./views/AuditView.vue'), meta: { title: '审计日志' } },
       { path: 'workers', component: () => import('./views/WorkersView.vue'), meta: { title: 'Worker' } },
     ],
   },

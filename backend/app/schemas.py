@@ -51,6 +51,10 @@ class PackageOut(BaseModel):
     params: list[dict[str, Any]] = Field(default_factory=list)
     limits: dict[str, Any] = Field(default_factory=dict)
     output: dict[str, Any] = Field(default_factory=dict)
+    status: str = "pending"
+    approved_at: datetime | None = None
+    approved_by: str | None = None
+    signature: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -450,6 +454,7 @@ class WorkflowNode(BaseModel):
     alias: str | None = None
     depends_on: list[str] = Field(default_factory=list)
     on_error: list[str] = Field(default_factory=list)
+    when: str | None = Field(default=None, max_length=200)
     params_override: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -587,6 +592,50 @@ class StreamEvent(BaseModel):
     batch_id: int | None = None
     shard_id: int | None = None
     data: dict[str, Any] = Field(default_factory=dict)
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class LoginResponse(BaseModel):
+    token: str
+    username: str
+    role: str
+    expires_at: datetime
+
+
+class UserCreate(BaseModel):
+    username: str = Field(min_length=2, max_length=64)
+    password: str = Field(min_length=6, max_length=128)
+    role: Literal["admin", "operator", "viewer"] = "operator"
+
+
+class UserUpdate(BaseModel):
+    password: str | None = Field(default=None, min_length=6, max_length=128)
+    role: Literal["admin", "operator", "viewer"] | None = None
+    enabled: bool | None = None
+
+
+class UserOut(BaseModel):
+    id: int
+    username: str
+    role: str
+    enabled: bool
+    last_login_at: datetime | None = None
+    created_at: datetime
+
+
+class AuditOut(BaseModel):
+    id: int
+    actor: str
+    role: str
+    method: str
+    path: str
+    status_code: int
+    ip: str | None = None
+    created_at: datetime
 
 
 class NotificationOut(BaseModel):

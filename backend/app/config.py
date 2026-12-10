@@ -58,8 +58,14 @@ class Settings(BaseSettings):
     alert_webhook_url: str = ""
     alert_stall_seconds: int = 1800
 
-    # 访问令牌：非空时 /api/* 需要 X-API-Token 头
+    # 访问令牌：非空时 /api/* 需要 X-API-Token 头（兼容模式）
     auth_token: str = ""
+
+    # RBAC：开启后使用用户登录（Bearer 令牌），关闭时沿用单一访问令牌
+    rbac_enabled: bool = False
+    admin_username: str = "admin"
+    admin_password: str = "admin123"
+    token_ttl_hours: int = 12
 
     @property
     def cors_origin_list(self) -> list[str]:

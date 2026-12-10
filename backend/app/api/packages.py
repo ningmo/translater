@@ -5,12 +5,14 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..config import settings
+from ..models import utcnow
+from ..security import sign_checksum
 from ..db import get_db
 from ..models import Task, TaskPackage
 from ..schemas import ManifestPreview, PackageList, PackageOut
@@ -94,6 +96,40 @@ def upload_package(
     except PackageImportError as exc:
         detail = {"message": str(exc), "errors": exc.errors} if exc.errors else str(exc)
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail) from exc
+    return PackageOut(**to_out(package))
+
+
+def _require_admin(request: Request) -> None:
+    if not settings.rbac_enabled:
+        return
+    role = getattr(request.state, "role", None)
+    if role not in ("admin", "service"):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "需要管理员权限")
+
+
+@router.post("/{package_id}/approve", response_model=PackageOut)
+def approve_package(package_id: int, request: Request, db: Session = Depends(get_db)) -> PackageOut:
+    _require_admin(request)
+    package = _get_package(db, package_id)
+    package.status = "approved"
+    package.approved_at = utcnow()
+    package.approved_by = getattr(request.state, "actor", None) or "token"
+    package.signature = sign_checksum(package.checksum)
+    db.commit()
+    db.refresh(package)
+    return PackageOut(**to_out(package))
+
+
+@router.post("/{package_id}/reject", response_model=PackageOut)
+def reject_package(package_id: int, request: Request, db: Session = Depends(get_db)) -> PackageOut:
+    _require_admin(request)
+    package = _get_package(db, package_id)
+    package.status = "rejected"
+    package.approved_at = None
+    package.approved_by = getattr(request.state, "actor", None) or "token"
+    package.signature = None
+    db.commit()
+    db.refresh(package)
     return PackageOut(**to_out(package))
 
 

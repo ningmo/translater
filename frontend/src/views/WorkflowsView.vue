@@ -85,6 +85,7 @@
             :value="other.id"
           />
         </el-select>
+        <el-input v-model="node.when" placeholder="条件 a.rows > 0" style="width: 130px" />
         <el-select v-model="node.on_error" multiple placeholder="错误分支" style="width: 110px">
           <el-option
             v-for="other in form.nodes.filter((item) => item.id !== node.id)"
@@ -272,6 +273,7 @@ function openEdit(row) {
       alias: node.alias || '',
       depends_on: [...(node.depends_on || [])],
       on_error: [...(node.on_error || [])],
+      when: node.when || '',
       params_override: node.params_override || {},
     })),
   })
@@ -282,7 +284,7 @@ function addNode() {
   let index = form.nodes.length + 1
   const used = new Set(form.nodes.map((node) => node.id))
   while (used.has(`n${index}`)) index += 1
-  form.nodes.push({ id: `n${index}`, task_id: null, alias: '', depends_on: [], on_error: [], params_override: {} })
+  form.nodes.push({ id: `n${index}`, task_id: null, alias: '', depends_on: [], on_error: [], when: '', params_override: {} })
 }
 
 function removeNode(index) {
@@ -304,6 +306,7 @@ async function save() {
       alias: node.alias || null,
       depends_on: node.depends_on,
       on_error: node.on_error || [],
+      when: node.when || null,
       params_override: node.params_override || {},
     })),
   }

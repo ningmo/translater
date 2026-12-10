@@ -20,6 +20,7 @@
 - **编排增强（P0）**：批次/工作流执行时间线（Gantt）、按原参数回放批次（转换复用上游批次）、节点错误分支（`on_error`，未触发的错误节点标记为 skipped）。
 - **编排增强（P1）**：按日期区间回填（每天一个批次并注入日期参数）、事件触发器（Webhook 调用 / 文件到达）、工作流节点输出变量（下游参数可引用 `${节点.rows}` / `${节点.table}`）。
 - **可靠性加固（P0/P1）**：独立分片心跳（长请求不被误回收）、异步流式导出、工作流运行级暂停/恢复/取消/超时、调度租约（多实例安全）、完整任务日志、POSIX 资源限制。
+- **RBAC 与审计**：用户登录（admin/operator/viewer）、写操作审计日志、任务包审批与签名；DAG 节点支持条件分支（`when: "a.rows > 0"`），条件不满足时节点及其下游标记 skipped。
 - **更多存储**：ClickHouse（HTTP + ReplacingMergeTree）、MongoDB（主键 upsert）。
 - **告警**：批次失败/部分成功、拆分截断、长时间无进度 → Webhook + 告警记录页。
 - **访问控制**：可选的 API 令牌（前端「令牌」按钮、Worker `--token`）。
@@ -178,8 +179,10 @@ python scripts\e2e_smoke.py --api http://127.0.0.1:8000 --package dist\demo_craw
 阶段 1–7 全部完成，方案中的功能均已落地。已知边界：
 
 - 调度、SSE 事件流是 API 进程内状态，**后端需单实例**运行；多实例部署需先把调度与事件流外置（见部署手册「扩容」）。
-- 权限只做了全局 API 令牌，没有用户/角色/分组级 RBAC；多租户场景需要补充。
-- 工作流目前是「任务级 DAG + 表传递」，没有 Kestra 式的事件触发、回填、变量模板。
+- 权限已支持用户/角色（admin/operator/viewer）与审计，但**没有分组级 ACL**；多租户场景仍需补充。
+- 任务包审批为管理员通过/拒绝，签名是服务端 HMAC 校验值，尚未实现外部 GPG 签名与发布流程。
+- 工作流支持条件分支与错误分支，但没有循环/ForEach、子流程与任务间流式传递。
+- Redis 就绪队列尚未落地，Worker 仍通过数据库轮询领取分片（调度租约已保证多实例安全）。
 - 生产化联调已用真实 ClickHouse 24.8 / MongoDB 7 / PostgreSQL 16 / SeaweedFS 验证，见
   `scripts/e2e_production.py` 与验收报告；容器化后端/Worker 见 `deploy/docker-compose.yml`。
 - 前端任务包上传暂只支持 zip，没有在线编辑器。

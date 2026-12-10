@@ -45,6 +45,11 @@ def _get_package(db: Session, package_id: int) -> TaskPackage:
     package = db.get(TaskPackage, package_id)
     if package is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"任务包 {package_id} 不存在")
+    if package.status != "approved":
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"任务包 {package.name} v{package.version} 尚未审批（当前 {package.status}）",
+        )
     return package
 
 
