@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     # 批次拆分超时秒数，超过后批次标记失败
     split_stale_seconds: int = 600
 
+    # Redis 就绪队列；为空时 Worker 通过数据库轮询领取
+    redis_url: str = ""
+
     # 是否启动进程内调度线程（测试环境可关闭）
     scheduler_enabled: bool = True
 

@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from ..models import Batch, Shard, Task, TaskPackage, utcnow
 from ..storage import Storage, key_from_uri
 from .progress import publish_batch_status
+from .ready_queue import enqueue_shards
 from .probe import CountProbe
 from .splitter import SplitResult, ShardPlan, next_split_children, plan_split
 
@@ -68,8 +69,10 @@ def split_batch_task(
         if batch.status != "splitting":
             logger.info("批次 %s 状态已变为 %s，跳过拆分落库", batch.id, batch.status)
             return
-        _materialize(db, batch, result, manifest, strategy)
+        shard_ids = _materialize(db, batch, result, manifest, strategy)
         db.commit()
+        if shard_ids:
+            enqueue_shards(shard_ids)
         if result.truncated:
             from .alerts import notify_truncated
 
@@ -115,20 +118,22 @@ def _run_plan(
             return SplitResult(plans=[ShardPlan(condition=dict(params))], mode="fallback")
 
 
-def _materialize(db: Session, batch: Batch, result: SplitResult, manifest: Manifest, strategy: dict[str, Any]) -> None:
+def _materialize(db: Session, batch: Batch, result: SplitResult, manifest: Manifest, strategy: dict[str, Any]) -> list[int]:
     for shard in db.scalars(select(Shard).where(Shard.batch_id == batch.id)).all():
         db.delete(shard)
 
     plans = result.plans or [ShardPlan(condition=dict(batch.params_snapshot or {}))]
+    shard_ids: list[int] = []
     for plan in plans:
-        db.add(
-            Shard(
-                batch_id=batch.id,
-                condition=plan.condition,
-                estimated_count=plan.estimated,
-                split_level=plan.level,
-            )
+        shard = Shard(
+            batch_id=batch.id,
+            condition=plan.condition,
+            estimated_count=plan.estimated,
+            split_level=plan.level,
         )
+        db.add(shard)
+        db.flush()
+        shard_ids.append(shard.id)
 
     batch.total_shards = len(plans)
     batch.done_shards = 0
@@ -149,6 +154,7 @@ def _materialize(db: Session, batch: Batch, result: SplitResult, manifest: Manif
         },
     }
     publish_batch_status(batch.id, batch.status, record_count=0)
+    return shard_ids
 
 
 def _fail(db: Session, batch: Batch, message: str) -> None:

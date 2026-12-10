@@ -23,6 +23,7 @@ from ..models import (
 )
 from ..security import decrypt_secret
 from .progress import publish_batch_status, publish_progress, publish_shard_status
+from .ready_queue import enqueue_shards, pop_shards
 from .splitting import split_truncated_shard
 
 DEFAULT_RETRY: dict[str, Any] = {
@@ -82,15 +83,21 @@ def create_batch(
     db.add(batch)
     db.flush()
 
+    transform_shard_id = None
     if is_transform:
         # 转换任务不做条件拆分：一个批次就是一个分片，输入来自上游批次
-        db.add(Shard(batch_id=batch.id, condition=params, status="pending"))
+        shard = Shard(batch_id=batch.id, condition=params, status="pending")
+        db.add(shard)
         batch.total_shards = 1
         batch.started_at = utcnow()
         batch.split_info = {"mode": "transform"}
+        db.flush()
+        transform_shard_id = shard.id
 
     db.commit()
     db.refresh(batch)
+    if transform_shard_id is not None:
+        enqueue_shards([transform_shard_id])
     publish_batch_status(batch.id, batch.status)
     return batch
 
@@ -157,16 +164,20 @@ def retry_failed_shards(db: Session, batch: Batch) -> Batch:
     ).all()
     if not failed:
         raise ExecutionError("没有失败的分片可重跑")
+    retry_ids: list[int] = []
     for shard in failed:
         shard.status = "pending"
         shard.attempt = 0
         shard.next_retry_at = None
         shard.error_message = None
         shard.finished_at = None
+        retry_ids.append(shard.id)
     batch.status = "running"
     batch.finished_at = None
     recompute_batch(db, batch)
     db.commit()
+    if retry_ids:
+        enqueue_shards(retry_ids)
     return batch
 
 
@@ -225,6 +236,7 @@ def housekeeping(db: Session) -> None:
     now = utcnow()
     cutoff = now - timedelta(seconds=settings.worker_stale_seconds)
 
+    requeued_ids: list[int] = []
     stale = db.scalars(
         select(Shard).where(
             Shard.status == "running",
@@ -235,6 +247,7 @@ def housekeeping(db: Session) -> None:
         shard.status = "pending"
         shard.worker_id = None
         shard.error_message = "Worker 心跳超时，分片已回收"
+        requeued_ids.append(shard.id)
         attempt = db.scalar(
             select(ShardAttempt)
             .where(ShardAttempt.shard_id == shard.id, ShardAttempt.status == "running")
@@ -254,6 +267,7 @@ def housekeeping(db: Session) -> None:
     for shard in due:
         shard.status = "pending"
         shard.next_retry_at = None
+        requeued_ids.append(shard.id)
 
     # 已取消批次下残留的待执行分片统一置为取消
     db.execute(
@@ -278,6 +292,8 @@ def housekeeping(db: Session) -> None:
 
     if stale or due or stale_splits:
         db.commit()
+    if requeued_ids:
+        enqueue_shards(requeued_ids)
 
 
 # --------------------------------------------------------------------------- 派发
@@ -297,15 +313,30 @@ def claim_shards(db: Session, worker: Worker, slots: int) -> list[dict[str, Any]
     housekeeping(db)
 
     running = _running_counts(db)
-    candidates = db.execute(
+    limit = max(20, slots * 10)
+    base_query = (
         select(Shard, Batch, Task, TaskPackage)
         .join(Batch, Shard.batch_id == Batch.id)
         .join(Task, Batch.task_id == Task.id)
         .join(TaskPackage, Task.package_id == TaskPackage.id)
         .where(Shard.status == "pending", Batch.status == "running", Task.enabled.is_(True))
-        .order_by(Shard.id)
-        .limit(max(20, slots * 10))
-    ).all()
+    )
+
+    rows: list[Any] = []
+    queued_ids = pop_shards(limit)
+    if queued_ids:
+        rows.extend(db.execute(base_query.where(Shard.id.in_(queued_ids))).all())
+    if len(rows) < limit:
+        rows.extend(db.execute(base_query.order_by(Shard.id).limit(limit)).all())
+
+    candidates = []
+    seen_ids: set[int] = set()
+    for row in rows:
+        shard = row[0]
+        if shard.id in seen_ids:
+            continue
+        seen_ids.add(shard.id)
+        candidates.append(row)
 
     worker_tags = set(worker.tags or [])
     jobs: list[dict[str, Any]] = []

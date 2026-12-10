@@ -14,3 +14,4 @@ croniter>=3.0
 openpyxl>=3.1
 pyarrow>=17
 pymongo>=4.0
+redis>=5.0
