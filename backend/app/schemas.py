@@ -455,6 +455,8 @@ class WorkflowNode(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     on_error: list[str] = Field(default_factory=list)
     when: str | None = Field(default=None, max_length=200)
+    foreach: list[Any] | None = None
+    foreach_param: str | None = Field(default=None, max_length=64)
     params_override: dict[str, Any] = Field(default_factory=dict)
 
 

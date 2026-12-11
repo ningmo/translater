@@ -86,6 +86,8 @@
           />
         </el-select>
         <el-input v-model="node.when" placeholder="条件 a.rows > 0" style="width: 130px" />
+        <el-input v-model="node.foreach" placeholder="遍历列表 a,b,c" style="width: 140px" />
+        <el-input v-model="node.foreach_param" placeholder="注入参数名" style="width: 110px" />
         <el-select v-model="node.on_error" multiple placeholder="错误分支" style="width: 110px">
           <el-option
             v-for="other in form.nodes.filter((item) => item.id !== node.id)"
@@ -274,6 +276,8 @@ function openEdit(row) {
       depends_on: [...(node.depends_on || [])],
       on_error: [...(node.on_error || [])],
       when: node.when || '',
+      foreach: node.foreach ? node.foreach.split(',').map((item) => item.trim()).filter(Boolean) : null,
+      foreach_param: node.foreach_param || null,
       params_override: node.params_override || {},
     })),
   })
@@ -284,7 +288,7 @@ function addNode() {
   let index = form.nodes.length + 1
   const used = new Set(form.nodes.map((node) => node.id))
   while (used.has(`n${index}`)) index += 1
-  form.nodes.push({ id: `n${index}`, task_id: null, alias: '', depends_on: [], on_error: [], when: '', params_override: {} })
+  form.nodes.push({ id: `n${index}`, task_id: null, alias: '', depends_on: [], on_error: [], when: '', foreach: '', foreach_param: '', params_override: {} })
 }
 
 function removeNode(index) {
@@ -307,6 +311,8 @@ async function save() {
       depends_on: node.depends_on,
       on_error: node.on_error || [],
       when: node.when || null,
+      foreach: node.foreach || null,
+      foreach_param: node.foreach_param || null,
       params_override: node.params_override || {},
     })),
   }

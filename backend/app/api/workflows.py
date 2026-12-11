@@ -24,6 +24,7 @@ from ..services.workflow import (
     WorkflowError,
     cancel_run,
     dag_nodes,
+    expand_foreach,
     pause_run,
     retry_failed_nodes,
     resume_run,
@@ -78,7 +79,7 @@ def _run_detail(db: Session, run: WorkflowRun) -> WorkflowRunDetail:
     workflow = db.get(Workflow, run.workflow_id)
     states = (run.stats or {}).get("nodes") or {}
     nodes: list[WorkflowNodeRun] = []
-    for node in dag_nodes(workflow.dag if workflow else None):
+    for node in dag_nodes(expand_foreach(workflow.dag) if workflow else None):
         state = states.get(node["id"]) or {}
         task = db.get(Task, node.get("task_id") or -1)
         nodes.append(
@@ -299,7 +300,7 @@ def run_timeline(run_id: int, db: Session = Depends(get_db)) -> TimelineOut:
     workflow = db.get(Workflow, run.workflow_id)
     states = (run.stats or {}).get("nodes") or {}
     rows: list[TimelineRow] = []
-    for node in dag_nodes(workflow.dag if workflow else None):
+    for node in dag_nodes(expand_foreach(workflow.dag) if workflow else None):
         state = states.get(node["id"]) or {}
         batch = db.get(Batch, state["batch_id"]) if state.get("batch_id") else None
         task = db.get(Task, node.get("task_id") or -1)

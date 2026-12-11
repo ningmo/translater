@@ -90,6 +90,58 @@ def _node_map(dag: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
     return {node["id"]: node for node in dag_nodes(dag)}
 
 
+def expand_foreach(dag: dict[str, Any] | None) -> dict[str, Any]:
+    """把带 foreach 的节点展开成一节点一项，并在依赖里做映射。
+
+    展开发生在运行开始时，工作流定义本身保持模板形态。
+    """
+    nodes = dag_nodes(dag)
+    expanded: list[dict[str, Any]] = []
+    mapping: dict[str, list[str]] = {}
+
+    for node in nodes:
+        items = node.get("foreach")
+        if isinstance(items, list) and items:
+            param = node.get("foreach_param") or "item"
+            ids: list[str] = []
+            for index, item in enumerate(items):
+                child = dict(node)
+                child_id = f"{node['id']}#{index + 1}"
+                child["id"] = child_id
+                child.pop("foreach", None)
+                child.pop("foreach_param", None)
+                overrides = dict(node.get("params_override") or {})
+                overrides[param] = item
+                child["params_override"] = overrides
+                alias = node.get("alias") or node["id"]
+                child["alias"] = f"{alias} · {item}"
+                ids.append(child_id)
+                expanded.append(child)
+            mapping[node["id"]] = ids
+        else:
+            copy = dict(node)
+            copy.pop("foreach", None)
+            copy.pop("foreach_param", None)
+            expanded.append(copy)
+            mapping[node["id"]] = [node["id"]]
+
+    for node in expanded:
+        if node.get("depends_on"):
+            node["depends_on"] = [
+                new_id
+                for dep in node["depends_on"]
+                for new_id in mapping.get(dep, [dep])
+            ]
+        if node.get("on_error"):
+            node["on_error"] = [
+                new_id
+                for target in node["on_error"]
+                for new_id in mapping.get(target, [target])
+            ]
+
+    return {"nodes": expanded}
+
+
 def validate_dag(db: Session, dag: dict[str, Any] | None) -> list[str]:
     nodes = dag_nodes(dag)
     errors: list[str] = []
@@ -135,6 +187,15 @@ def validate_dag(db: Session, dag: dict[str, Any] | None) -> list[str]:
                 errors.append(f"节点 {node_id} 的错误分支不能指向自己")
             elif target not in known:
                 errors.append(f"节点 {node_id} 的错误分支指向了不存在的节点 {target}")
+        foreach_items = node.get("foreach")
+        if foreach_items is not None:
+            if not isinstance(foreach_items, list) or not foreach_items:
+                errors.append(f"节点 {node_id} 的 foreach 必须是非空数组")
+            elif len(foreach_items) > 100:
+                errors.append(f"节点 {node_id} 的 foreach 最多 100 项")
+            param = node.get("foreach_param")
+            if param and not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", str(param)):
+                errors.append(f"节点 {node_id} 的 foreach_param 必须是合法参数名")
         condition = node.get("when")
         if condition:
             match = _WHEN_RE.match(condition)
@@ -218,8 +279,9 @@ def start_workflow_run(
     if errors:
         raise WorkflowError("DAG 校验失败：" + "；".join(errors))
 
+    expanded_dag = expand_foreach(workflow.dag)
     states = {}
-    for node in dag_nodes(workflow.dag):
+    for node in dag_nodes(expanded_dag):
         states[node["id"]] = {
             "task_id": node["task_id"],
             "alias": node.get("alias"),
@@ -303,7 +365,7 @@ def retry_failed_nodes(
 
     states = _node_state(run)
     reset = False
-    for node in dag_nodes(workflow.dag):
+    for node in dag_nodes(expand_foreach(workflow.dag)):
         state = states.get(node["id"])
         if state and state.get("status") in ("failed", "cancelled", "blocked"):
             state.update(
@@ -334,10 +396,10 @@ def _dispatch_ready(
     workflow = db.get(Workflow, run.workflow_id)
     if workflow is None:
         return
-    all_nodes = dag_nodes(workflow.dag)
+    all_nodes = dag_nodes(expand_foreach(workflow.dag))
     nodes = _topo_order(all_nodes)
     state_map = _node_state(run)
-    node_map = _node_map(workflow.dag)
+    node_map = _node_map({"nodes": nodes})
     gated = {target for node in all_nodes for target in (node.get("on_error") or [])}
     changed = False
 
