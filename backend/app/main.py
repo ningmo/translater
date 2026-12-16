@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hmac
+import re
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -36,8 +38,25 @@ from .services.scheduler import start_scheduler, stop_scheduler
 from .services.seed import seed_defaults
 
 
+def _validate_secret_key() -> None:
+    """配置了 COLLECTOR_SECRET_KEY 时校验其为合法 Fernet key，避免运行时才失败。"""
+    if not settings.secret_key:
+        return
+    try:
+        from cryptography.fernet import Fernet
+
+        Fernet(settings.secret_key.encode())
+    except Exception as exc:  # noqa: BLE001 - 配置错误要在启动时暴露
+        raise RuntimeError(
+            "COLLECTOR_SECRET_KEY 不是合法的 Fernet key，"
+            "请用 python -c \"from cryptography.fernet import Fernet;"
+            "print(Fernet.generate_key().decode())\" 重新生成"
+        ) from exc
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    _validate_secret_key()
     if settings.auto_create_tables:
         init_db()
         seed_defaults()
@@ -86,7 +105,7 @@ def _write_audit(
                     actor=actor,
                     role=role,
                     method=method,
-                    path=path,
+                    path=path[:255],
                     status_code=status_code,
                     ip=ip,
                 )
@@ -96,6 +115,45 @@ def _write_audit(
         import logging
 
         logging.getLogger(__name__).warning("写审计日志失败", exc_info=True)
+
+
+def _rbac_user(db, payload: dict) -> tuple[str, str] | None:
+    """以数据库中的当前用户为准校验令牌；停用/删除/降权后旧令牌立即失效。"""
+    from .models import User
+
+    user_id = payload.get("uid")
+    username = str(payload.get("username") or "")
+    user = None
+    if user_id is not None:
+        # 令牌携带 uid 时只按 uid 查库，并校验用户名未漂移（防伪造 uid+新用户名）
+        try:
+            user = db.get(User, int(user_id))
+        except (TypeError, ValueError):
+            user = None
+        if user is not None and username and user.username != username:
+            return None
+    elif username:
+        from sqlalchemy import select
+
+        user = db.scalar(select(User).where(User.username == username))
+    if user is None or not user.enabled:
+        return None
+    role = user.role if user.role in ("admin", "operator", "viewer") else "viewer"
+    return user.username, role
+
+
+_SSE_EVENTS_PATH_RE = re.compile(
+    rf"^{re.escape(settings.api_prefix)}/batches/(\d+)/events$"
+)
+
+
+def _extract_query_token(request: Request) -> str | None:
+    """SSE（EventSource）无法自定义请求头，允许 GET /batches/{id}/events 用 ?token= 携带令牌。"""
+    if request.method != "GET":
+        return None
+    if not _SSE_EVENTS_PATH_RE.fullmatch(request.url.path):
+        return None
+    return request.query_params.get("token") or None
 
 
 @app.middleware("http")
@@ -112,25 +170,41 @@ async def auth_middleware(request: Request, call_next):
         return await call_next(request)
 
     if settings.rbac_enabled:
+        query_token = _extract_query_token(request)
         authorization = request.headers.get("Authorization", "")
         payload = (
             decode_user_token(authorization[7:])
             if authorization.lower().startswith("bearer ")
             else None
         )
-        service_token = bool(settings.auth_token) and (
-            request.headers.get("X-API-Token") == settings.auth_token
+        if payload is None and query_token:
+            payload = decode_user_token(query_token)
+        auth_token = settings.auth_token.strip()
+        service_token = (
+            bool(auth_token)
+            and hmac.compare_digest(request.headers.get("X-API-Token") or "", auth_token)
         )
+        if not service_token and query_token and auth_token:
+            service_token = hmac.compare_digest(query_token, auth_token)
 
+        actor_role: tuple[str, str] | None = None
         if payload:
-            actor = str(payload.get("username") or "?")
-            role = str(payload.get("role") or "viewer")
-            if role not in ("admin", "operator", "viewer"):
-                role = "viewer"
+            factory = getattr(request.app.state, "session_factory", None)
+            if factory is not None:
+                with factory() as db:
+                    actor_role = _rbac_user(db, payload)
+            else:  # pragma: no cover - 未挂接 session factory 时退化为令牌内容
+                actor = str(payload.get("username") or "?")
+                role = str(payload.get("role") or "viewer")
+                if role not in ("admin", "operator", "viewer"):
+                    role = "viewer"
+                actor_role = (actor, role)
         elif service_token:
-            actor, role = "service", "service"
-        else:
+            actor_role = ("service", "service")
+
+        if actor_role is None:
             return JSONResponse({"detail": "未登录或登录已过期"}, status_code=401)
+        actor, role = actor_role
 
         if role == "viewer" and method in MUTATING_METHODS:
             return JSONResponse({"detail": "只读角色不能执行该操作"}, status_code=403)
@@ -155,15 +229,19 @@ async def auth_middleware(request: Request, call_next):
             )
         return response
 
-    # 兼容模式：单一访问令牌
-    token = settings.auth_token.strip()
-    if token:
-        provided = request.headers.get("X-API-Token") or ""
+    # 兼容模式：单一访问令牌（SSE 允许 GET /batches/{id}/events 用 ?token=）
+    auth_token = settings.auth_token.strip()
+    if auth_token:
+        provided = ""
+        if _extract_query_token(request):
+            provided = request.query_params.get("token") or ""
+        if not provided:
+            provided = request.headers.get("X-API-Token") or ""
         if not provided:
             authorization = request.headers.get("Authorization", "")
             if authorization.lower().startswith("bearer "):
                 provided = authorization[7:]
-        if provided != token:
+        if not hmac.compare_digest(provided, auth_token):
             return JSONResponse({"detail": "未授权：请提供有效的访问令牌"}, status_code=401)
         request.state.actor, request.state.role = "token", "operator"
     return await call_next(request)

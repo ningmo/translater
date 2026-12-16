@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 # --------------------------------------------------------------------------- 分组
@@ -438,14 +438,23 @@ class ProgressResponse(BaseModel):
 class FinishRequest(BaseModel):
     worker_id: str
     status: Literal["success", "failed", "cancelled"]
+    attempt: int | None = Field(default=None, description="发起上报的分片尝试编号，用于拒绝过期 Worker 的迟到上报")
     records: int = 0
     error_type: str | None = None
     error_message: str | None = None
     traceback: str | None = None
-    log_text: str | None = None
+    log_text: str | None = Field(default=None, description="日志文本，超长部分截断保留尾部")
     checkpoint: dict[str, Any] | None = None
     schema_def: dict[str, Any] | None = None
     log_tail: str | None = None
+
+    @field_validator("log_text")
+    @classmethod
+    def _clamp_log_text(cls, value: str | None) -> str | None:
+        """超长日志截断保留尾部，直接拒绝会 422 导致结果丢失。"""
+        if value is not None and len(value) > 2_000_000:
+            return value[-2_000_000:]
+        return value
 
 
 class WorkflowNode(BaseModel):

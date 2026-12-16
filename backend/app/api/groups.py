@@ -101,6 +101,15 @@ def update_group(group_id: int, payload: GroupUpdate, db: Session = Depends(get_
         name = (data["name"] or "").strip()
         if not name:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "分组名称不能为空")
+        sibling = db.scalar(
+            select(TaskGroup).where(
+                TaskGroup.parent_id == group.parent_id,
+                TaskGroup.name == name,
+                TaskGroup.id != group_id,
+            )
+        )
+        if sibling is not None:
+            raise HTTPException(status.HTTP_409_CONFLICT, "同级下已存在同名分组")
         group.name = name
     if "description" in data:
         group.description = data["description"]

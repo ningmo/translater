@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -130,19 +132,22 @@ class ApiClient:
 
     def download(self, path: str, dest: Path, *, expected_sha256: str | None = None) -> Path:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_suffix(dest.suffix + ".part")
-        digest = hashlib.sha256()
-        with self.session.get(self._url(path), stream=True, timeout=self.timeout) as response:
-            if response.status_code >= 400:
-                raise ApiError(f"下载任务包失败：{response.status_code}")
-            with tmp.open("wb") as handle:
-                for chunk in response.iter_content(262144):
-                    if not chunk:
-                        continue
-                    handle.write(chunk)
-                    digest.update(chunk)
-        if expected_sha256 and digest.hexdigest() != expected_sha256:
+        # 唯一临时文件 + 原子替换：并发下载同一 checksum 时互不踩踏
+        tmp = dest.with_suffix(dest.suffix + f".part-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+        try:
+            digest = hashlib.sha256()
+            with self.session.get(self._url(path), stream=True, timeout=self.timeout) as response:
+                if response.status_code >= 400:
+                    raise ApiError(f"下载任务包失败：{response.status_code}")
+                with tmp.open("wb") as handle:
+                    for chunk in response.iter_content(262144):
+                        if not chunk:
+                            continue
+                        handle.write(chunk)
+                        digest.update(chunk)
+            if expected_sha256 and digest.hexdigest() != expected_sha256:
+                raise ApiError("任务包校验失败（sha256 不匹配）")
+            tmp.replace(dest)
+            return dest
+        finally:
             tmp.unlink(missing_ok=True)
-            raise ApiError("任务包校验失败（sha256 不匹配）")
-        tmp.replace(dest)
-        return dest

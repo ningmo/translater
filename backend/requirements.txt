@@ -10,6 +10,7 @@ requests>=2.31
 boto3>=1.35
 cryptography>=43
 psycopg[binary]>=3.2
+pymysql>=1.1
 croniter>=3.0
 openpyxl>=3.1
 pyarrow>=17

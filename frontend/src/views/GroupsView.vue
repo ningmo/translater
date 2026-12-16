@@ -94,7 +94,11 @@ async function save() {
 }
 
 async function remove(node) {
-  await ElMessageBox.confirm(`确认删除分组「${node.name}」？`, '删除分组', { type: 'warning' })
+  try {
+    await ElMessageBox.confirm(`确认删除分组「${node.name}」？`, '删除分组', { type: 'warning' })
+  } catch {
+    return
+  }
   await api.groups.remove(node.id)
   ElMessage.success('已删除')
   await load()

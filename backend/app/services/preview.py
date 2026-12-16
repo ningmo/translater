@@ -7,7 +7,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from collector_core.datasource import build_connection_url
+from collector_core.datasource import build_connection_url, validate_table_name
 from collector_core.engine import create_engine_for
 from collector_core.read import count_source_rows, iter_source_rows
 from sqlalchemy import MetaData, Table, func, inspect, select
@@ -68,6 +68,8 @@ def preview_table(
     batch_id: int | None = None,
     limit: int = 100,
 ) -> dict[str, Any]:
+    # 统一校验表名（支持 schema.table），防注入与路径遍历
+    table = validate_table_name(table)
     if data_source.kind == "file":
         return _preview_file(data_source, table, batch_id=batch_id, limit=limit)
     if data_source.kind in ("clickhouse", "mongodb"):
@@ -81,11 +83,15 @@ def preview_table(
     engine = create_engine_for(url)
     try:
         inspector = inspect(engine)
-        if not inspector.has_table(table):
+        schema = None
+        plain = table
+        if "." in table:
+            schema, _, plain = table.partition(".")
+        if not inspector.has_table(plain, schema=schema):
             return _empty(table)
 
         metadata = MetaData()
-        table_obj = Table(table, metadata, autoload_with=engine)
+        table_obj = Table(plain, metadata, autoload_with=engine, schema=schema)
         stmt = select(table_obj)
         count_stmt = select(func.count()).select_from(table_obj)
         if batch_id is not None and "_batch_id" in table_obj.columns:
@@ -114,8 +120,15 @@ def _preview_file(
     batch_id: int | None,
     limit: int,
 ) -> dict[str, Any]:
-    directory = Path((data_source.conn_json or {}).get("path") or "")
-    path = directory / f"{table}.jsonl"
+    name = (table or "").strip()
+    if "/" in name or "\\" in name or ".." in name or name in (".", ".."):
+        return _empty(table)
+    directory = Path((data_source.conn_json or {}).get("path") or "").resolve()
+    path = (directory / f"{name}.jsonl").resolve()
+    try:
+        path.relative_to(directory)
+    except ValueError:
+        return _empty(table)
     if not path.exists():
         return _empty(table)
 

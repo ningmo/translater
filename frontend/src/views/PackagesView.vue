@@ -120,8 +120,12 @@ async function handleUpload({ file }) {
   }
 }
 
-function download(row) {
-  window.open(api.packages.downloadUrl(row.id), '_blank')
+async function download(row) {
+  try {
+    await api.packages.download(row.id)
+  } catch {
+    ElMessage.error('下载失败，请稍后重试')
+  }
 }
 
 async function approve(row) {
@@ -137,7 +141,11 @@ async function reject(row) {
 }
 
 async function remove(row) {
-  await ElMessageBox.confirm(`确认删除任务包 ${row.name} v${row.version}？`, '删除', { type: 'warning' })
+  try {
+    await ElMessageBox.confirm(`确认删除任务包 ${row.name} v${row.version}？`, '删除', { type: 'warning' })
+  } catch {
+    return
+  }
   await api.packages.remove(row.id)
   ElMessage.success('已删除')
   await load()

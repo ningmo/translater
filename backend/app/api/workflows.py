@@ -161,10 +161,13 @@ def update_workflow(
         active = db.scalar(
             select(func.count())
             .select_from(WorkflowRun)
-            .where(WorkflowRun.workflow_id == workflow_id, WorkflowRun.status == "running")
+            .where(
+                WorkflowRun.workflow_id == workflow_id,
+                WorkflowRun.status.in_(("running", "paused")),
+            )
         )
         if active:
-            raise HTTPException(status.HTTP_409_CONFLICT, "工作流正在运行，暂不能修改 DAG")
+            raise HTTPException(status.HTTP_409_CONFLICT, "工作流正在运行或暂停，暂不能修改 DAG")
         errors = validate_dag(db, data["dag"])
         if errors:
             raise HTTPException(
@@ -193,10 +196,13 @@ def delete_workflow(workflow_id: int, db: Session = Depends(get_db)) -> None:
     active = db.scalar(
         select(func.count())
         .select_from(WorkflowRun)
-        .where(WorkflowRun.workflow_id == workflow_id, WorkflowRun.status == "running")
+        .where(
+            WorkflowRun.workflow_id == workflow_id,
+            WorkflowRun.status.in_(("running", "paused")),
+        )
     )
     if active:
-        raise HTTPException(status.HTTP_409_CONFLICT, "工作流正在运行，无法删除")
+        raise HTTPException(status.HTTP_409_CONFLICT, "工作流正在运行或暂停，无法删除")
     db.delete(workflow)
     db.commit()
 

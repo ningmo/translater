@@ -8,7 +8,7 @@
 - **任务包契约**：`manifest.yaml` 定义参数、拆分维度、单查询上限与写入主键；`collector` CLI 本地校验/试跑/打包。
 - **任务包管理**：zip 上传、manifest 校验、zip-slip / 压缩炸弹防护、同名同版本去重、本地目录或 MinIO/S3 存储。
 - **任务与分组**：树形分组、任务创建（根据 manifest 自动生成参数表单）、试运行预览（隔离子进程）。
-- **数据源**：SQLite / PostgreSQL / MySQL / JSONL 文件；密码 Fernet 加密；连接测试与目标表预览。
+- **数据源**：SQLite / PostgreSQL / MySQL / ClickHouse / MongoDB / JSONL 文件；密码 Fernet 加密；连接测试与目标表预览。
 - **执行引擎**：批次 → 分片 → Worker 领取；子进程执行任务代码；进度、断点、日志回传。
 - **存储**：按样本推断表结构、自动建表、新字段自动加列、按主键 upsert、写入系统字段 `_batch_id/_shard_id/_crawled_at`。
 - **可靠性**：可重试/致命错误区分、指数退避重试、心跳看门狗回收、从断点续跑、暂停/恢复/取消、重跑失败分片。
@@ -68,6 +68,7 @@ powershell -ExecutionPolicy Bypass -File scripts\start_frontend.ps1
 ```
 
 打开 http://127.0.0.1:5173 ，右上角「令牌」填 `deploy/.env` 里的 `COLLECTOR_AUTH_TOKEN`（示例配置默认 `dev-token-change-me`）。
+开启 RBAC（`COLLECTOR_RBAC_ENABLED=true`）后前端跳转登录页，用 `COLLECTOR_ADMIN_USERNAME` / `COLLECTOR_ADMIN_PASSWORD` 登录。
 
 不用 Docker 时，本地开发默认 SQLite + 本地目录存储，按下面的步骤直接运行即可。
 
@@ -156,6 +157,7 @@ python scripts\e2e_smoke.py --api http://127.0.0.1:8000 --package dist\demo_craw
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
 | `COLLECTOR_DATABASE_URL` | `sqlite:///backend/data/collector.db` | 元数据库 |
+| `COLLECTOR_AUTO_CREATE_TABLES` | `true` | 启动自动建表；生产用 `false` + Alembic 迁移 |
 | `COLLECTOR_STORAGE_BACKEND` | `local` | `local` / `s3` |
 | `COLLECTOR_STORAGE_LOCAL_ROOT` | `backend/data/storage` | 本地存储目录 |
 | `COLLECTOR_S3_ENDPOINT` / `_BUCKET` / `_ACCESS_KEY` / `_SECRET_KEY` | MinIO 默认值 | S3 兼容存储 |
@@ -163,6 +165,12 @@ python scripts\e2e_smoke.py --api http://127.0.0.1:8000 --package dist\demo_craw
 | `COLLECTOR_WORKER_STALE_SECONDS` | `90` | Worker 心跳超时，超时后分片回收 |
 | `COLLECTOR_SPLIT_STALE_SECONDS` | `600` | 批次拆分超时，超时后批次标记失败 |
 | `COLLECTOR_MAX_UPLOAD_MB` | `50` | 任务包大小上限 |
+| `COLLECTOR_REDIS_URL` | 空 | Redis 就绪队列；空时 Worker 轮询数据库领取 |
+| `COLLECTOR_SCHEDULER_ENABLED` | `true` | 进程内调度线程；测试环境可关 |
+| `COLLECTOR_AUTH_TOKEN` | 空 | 兼容模式访问令牌（`X-API-Token`） |
+| `COLLECTOR_RBAC_ENABLED` | `false` | 开启用户登录与角色控制 |
+| `COLLECTOR_ADMIN_USERNAME` / `_PASSWORD` | `admin` / `admin123` | 首次启动自动创建的管理员 |
+| `COLLECTOR_ALERT_WEBHOOK_URL` | 空 | 告警 Webhook；空则只记录不发送 |
 
 完整列表见 [.env.example](.env.example)。
 
@@ -183,9 +191,8 @@ python scripts\e2e_smoke.py --api http://127.0.0.1:8000 --package dist\demo_craw
 - 调度、SSE 事件流是 API 进程内状态，**后端需单实例**运行；多实例部署需先把调度与事件流外置（见部署手册「扩容」）。
 - 权限已支持用户/角色（admin/operator/viewer）与审计，但**没有分组级 ACL**；多租户场景仍需补充。
 - 任务包审批为管理员通过/拒绝，签名是服务端 HMAC 校验值，尚未实现外部 GPG 签名与发布流程。
-- 工作流支持条件分支与错误分支，但没有循环/ForEach、子流程与任务间流式传递。
+- 工作流支持条件分支（`when`）、错误分支（`on_error`）与 ForEach 静态列表扇出，但没有循环/子流程与任务间流式传递；ForEach 暂不支持从上游输出动态取列表。
 - Redis 就绪队列已落地，且保留数据库轮询兜底。
-- 子流程、分组级 ACL、外部 GPG 签名仍未实现；ForEach 已支持静态列表扇出，尚不支持从上游输出动态取列表。
 - 生产化联调已用真实 ClickHouse 24.8 / MongoDB 7 / PostgreSQL 16 / SeaweedFS 验证，见
   `scripts/e2e_production.py` 与验收报告；容器化后端/Worker 见 `deploy/docker-compose.yml`。
 - 前端任务包上传暂只支持 zip，没有在线编辑器。

@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..db import SessionLocal, get_db
@@ -82,8 +82,14 @@ def claim(payload: ClaimRequest, db: Session = Depends(get_db)) -> ClaimResponse
     if worker is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Worker 未注册")
     worker.last_seen_at = utcnow()
-    worker.active_shards = 0
     jobs = claim_shards(db, worker, payload.slots)
+    # active_shards 按 DB 中该 Worker 实际 running 的分片计数（含此前领取的）
+    worker.active_shards = db.scalar(
+        select(func.count())
+        .select_from(Shard)
+        .where(Shard.worker_id == worker.id, Shard.status == "running")
+    ) or 0
+    db.commit()
     return ClaimResponse(shards=[ShardJob(**job) for job in jobs])
 
 
@@ -130,30 +136,22 @@ def finish(
     shard = _get_shard_for_worker(db, shard_id, payload.worker_id)
     if shard.status != "running":
         return {"ok": True, "ignored": True, "status": shard.status}
-    finish_shard(db, shard, payload)
+    # attempt 校验：过期 Worker 的迟到上报直接忽略，防止旧 Worker 覆盖新尝试的结果
+    attempt_no = _running_attempt_no(db, shard)
+    if payload.attempt is not None and attempt_no is not None and payload.attempt != attempt_no:
+        return {
+            "ok": True,
+            "ignored": True,
+            "reason": "attempt_mismatch",
+            "expected": attempt_no,
+            "status": shard.status,
+        }
+    if not finish_shard(db, shard, payload):
+        db.rollback()
+        return {"ok": True, "ignored": True, "status": shard.status}
 
     if payload.log_text:
-        from sqlalchemy import select as _select
-
-        from ..models import ShardAttempt
-
-        attempt = db.scalar(
-            _select(ShardAttempt)
-            .where(ShardAttempt.shard_id == shard.id)
-            .order_by(ShardAttempt.id.desc())
-        )
-        if attempt is not None:
-            key = f"logs/shard-{shard.id}-attempt-{attempt.attempt_no}-{uuid4().hex[:8]}.log"
-            with tempfile.NamedTemporaryFile(
-                "w", suffix=".log", delete=False, encoding="utf-8", errors="replace"
-            ) as handle:
-                handle.write(payload.log_text)
-                temp_path = Path(handle.name)
-            try:
-                attempt.log_uri = storage.save_file(temp_path, key)
-            finally:
-                temp_path.unlink(missing_ok=True)
-            db.commit()
+        _save_attempt_log(db, shard, payload.log_text, storage, attempt_no)
 
     batch = db.get(Batch, shard.batch_id)
     if batch is not None and batch.workflow_run_id is not None and batch.status in (
@@ -166,3 +164,60 @@ def finish(
         on_batch_terminal(db, batch.id, storage, factory)
 
     return {"ok": True, "status": shard.status}
+
+
+def _running_attempt_no(db: Session, shard: Shard) -> int | None:
+    from sqlalchemy import select as _select
+
+    from ..models import ShardAttempt
+
+    attempt = db.scalar(
+        _select(ShardAttempt)
+        .where(ShardAttempt.shard_id == shard.id, ShardAttempt.status == "running")
+        .order_by(ShardAttempt.id.desc())
+    )
+    return attempt.attempt_no if attempt is not None else None
+
+
+MAX_LOG_BYTES = 2_000_000
+
+
+def _save_attempt_log(
+    db: Session, shard: Shard, log_text: str, storage: Storage, attempt_no: int | None
+) -> None:
+    """把本次结束的具体 ShardAttempt 的日志落盘。"""
+    from sqlalchemy import select as _select
+
+    from ..models import ShardAttempt
+
+    if attempt_no is None:
+        # finish_shard 已把 running 尝试置为终态，取最新的那条
+        attempt = db.scalar(
+            _select(ShardAttempt)
+            .where(ShardAttempt.shard_id == shard.id)
+            .order_by(ShardAttempt.id.desc())
+        )
+    else:
+        attempt = db.scalar(
+            _select(ShardAttempt)
+            .where(ShardAttempt.shard_id == shard.id, ShardAttempt.attempt_no == attempt_no)
+            .order_by(ShardAttempt.id.desc())
+        )
+    if attempt is None:
+        return
+    # 截断超长日志，避免单次上报撑爆存储
+    if len(log_text.encode("utf-8", errors="replace")) > MAX_LOG_BYTES:
+        log_text = log_text.encode("utf-8", errors="replace")[:MAX_LOG_BYTES].decode(
+            "utf-8", errors="ignore"
+        )
+    key = f"logs/shard-{shard.id}-attempt-{attempt.attempt_no}-{uuid4().hex[:8]}.log"
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".log", delete=False, encoding="utf-8", errors="replace"
+    ) as handle:
+        handle.write(log_text)
+        temp_path = Path(handle.name)
+    try:
+        attempt.log_uri = storage.save_file(temp_path, key)
+    finally:
+        temp_path.unlink(missing_ok=True)
+    db.commit()

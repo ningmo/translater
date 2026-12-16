@@ -1,0 +1,2 @@
+# 确保 shell 脚本跨平台提交/检出保持 LF，避免 CRLF 导致容器内报错
+*.sh text eol=lf

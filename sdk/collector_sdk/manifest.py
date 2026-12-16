@@ -11,6 +11,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+import re
+
 import yaml
 
 TASK_TYPES = {"crawler", "transform"}
@@ -74,14 +76,22 @@ def _is_name(value: str) -> bool:
     return all(ch.islower() or ch.isdigit() or ch == "_" for ch in value)
 
 
+_SEMVER_RE = re.compile(
+    r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+    r"(?:-(?:[0-9A-Za-z-]+)(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+
+
 def _is_version(value: str) -> bool:
+    """严格 SemVer：主.次.修订[-预发布][+构建]，且不允许 `..` 等畸形段。"""
     if not isinstance(value, str):
         return False
-    core = value.split("-")[0].split("+")[0]
-    parts = core.split(".")
-    if len(parts) != 3:
+    if not _SEMVER_RE.match(value):
         return False
-    return all(p.isdigit() for p in parts)
+    if ".." in value:
+        return False
+    return True
 
 
 def _is_entry(value: str) -> bool:

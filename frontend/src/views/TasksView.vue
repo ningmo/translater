@@ -75,8 +75,9 @@
             <el-option
               v-for="pkg in packages"
               :key="pkg.id"
-              :label="`${pkg.name} v${pkg.version}`"
+              :label="`${pkg.name} v${pkg.version}${pkg.status === 'approved' ? '' : '（待审批）'}`"
               :value="pkg.id"
+              :disabled="pkg.status !== 'approved'"
             />
           </el-select>
         </el-form-item>
@@ -127,7 +128,7 @@
       <template v-if="selectedPackage && selectedPackage.params.length">
         <div class="section-title">
           任务参数
-          <span class="muted">（橙色标记为阶段 4 的自动拆分维度）</span>
+          <span class="muted">（标记“可拆分”的参数可参与自动拆分）</span>
         </div>
         <el-form-item
           v-for="param in selectedPackage.params"
@@ -411,7 +412,8 @@ async function loadMeta() {
 function openCreate() {
   Object.assign(form, {
     name: '',
-    package_id: packages.value[0]?.id ?? null,
+    // 默认选第一个已审批的任务包
+    package_id: packages.value.find((pkg) => pkg.status === 'approved')?.id ?? null,
     group_id: null,
     data_source_id: datasources.value[0]?.id ?? null,
     target_table: '',
@@ -569,7 +571,11 @@ async function openPreview(row) {
 }
 
 async function removeTask(row) {
-  await ElMessageBox.confirm(`确认删除任务「${row.name}」？`, '删除任务', { type: 'warning' })
+  try {
+    await ElMessageBox.confirm(`确认删除任务「${row.name}」？`, '删除任务', { type: 'warning' })
+  } catch {
+    return
+  }
   await api.tasks.remove(row.id)
   ElMessage.success('已删除')
   await load()

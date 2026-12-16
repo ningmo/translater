@@ -106,13 +106,15 @@ def update_schedule(
 
 @router.post("/{schedule_id}/trigger", response_model=ScheduleOut)
 def trigger_schedule(schedule_id: int, db: Session = Depends(get_db)) -> ScheduleOut:
-    """立即执行一次：把 next_run_at 拉到现在，由调度线程处理（走同一防重入路径）。"""
+    """立即执行一次：把 next_run_at 拉到现在，由调度线程处理（走同一防重入路径）。
+
+    once 类型触发后 next_run_at 会被调度线程原子置空，无需在此停用；
+    停用会导致调度器把 once 触发误判为「手动触发后停用」而跳过执行。
+    """
     schedule = _get_schedule(db, schedule_id)
     if not schedule.enabled:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "调度已停用")
     schedule.next_run_at = utcnow()
-    if schedule.kind == "once":
-        schedule.enabled = False  # 手动触发后停用，避免再次执行
     db.commit()
     return _out(db, schedule)
 

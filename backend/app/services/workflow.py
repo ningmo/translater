@@ -9,6 +9,8 @@ from __future__ import annotations
 import copy
 import logging
 import re
+import threading
+import weakref
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -23,7 +25,7 @@ from .splitting import split_batch_task
 logger = logging.getLogger(__name__)
 
 _WHEN_RE = re.compile(
-    r"^\s*([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\s*(==|!=|>=|<=|>|<)\s*(.+?)\s*$"
+    r"^\s*([A-Za-z0-9_#]+)\.([A-Za-z0-9_]+)\s*(==|!=|>=|<=|>|<)\s*(.+?)\s*$"
 )
 
 
@@ -212,7 +214,8 @@ def validate_dag(db: Session, dag: dict[str, Any] | None) -> list[str]:
         if len(order) != len(nodes):
             errors.append("工作流存在循环依赖")
 
-    # transform 节点必须有且仅有一个上游（作为数据输入）
+    # transform 节点必须有且仅有一个上游（作为数据输入）；
+    # 若上游是 foreach 展开成多项，转换节点无法唯一定位输入，也要拒绝
     for node in nodes:
         task = tasks.get(node.get("task_id")) if isinstance(node.get("task_id"), int) else None
         if task is None or task.package is None:
@@ -221,6 +224,13 @@ def validate_dag(db: Session, dag: dict[str, Any] | None) -> list[str]:
         if task.package.type == "transform":
             if len(deps) != 1:
                 errors.append(f"转换节点 {node.get('id')} 必须有且仅有一个上游节点")
+            else:
+                dep = next((n for n in nodes if n.get("id") == deps[0]), None)
+                if dep is not None and isinstance(dep.get("foreach"), list) and len(dep["foreach"]) > 1:
+                    errors.append(
+                        f"转换节点 {node.get('id')} 的上游 {deps[0]} 会展开成 "
+                        f"{len(dep['foreach'])} 项，无法唯一定位输入"
+                    )
         elif not deps:
             continue
 
@@ -232,12 +242,16 @@ def _topo_order(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     indegree = {node["id"]: 0 for node in nodes}
     children: dict[str, list[str]] = {node["id"]: [] for node in nodes}
     for node in nodes:
-        # 错误分支也是一条有向边：处理节点必须在触发节点之后；同时参与环检测
-        edges = list(node.get("depends_on") or []) + list(node.get("on_error") or [])
-        for dep in edges:
+        # 依赖边：dep -> node（dep 先处理）
+        for dep in node.get("depends_on") or []:
             if dep in index:
                 indegree[node["id"]] += 1
                 children[dep].append(node["id"])
+        # 错误分支边：node -> target（错误处理节点在触发节点之后处理），并参与环检测
+        for target in node.get("on_error") or []:
+            if target in index:
+                indegree[target] += 1
+                children[node["id"]].append(target)
 
     queue = [node for node in nodes if indegree[node["id"]] == 0]
     ordered: list[dict[str, Any]] = []
@@ -310,6 +324,25 @@ def start_workflow_run(
     return run
 
 
+_intro_locks: "weakref.WeakValueDictionary[int, threading.Lock]" = weakref.WeakValueDictionary()
+_intro_locks_guard = threading.Lock()
+# 有界兜底：WeakValueDictionary 只在无外部引用时回收，若锁对象被长期持有
+# （理论不会）超过上限就整体清理，防止极端场景下无限增长
+_INTRO_LOCKS_MAX = 4096
+
+
+def _run_intro_lock(run_id: int) -> threading.Lock:
+    """按 run 维度的线程锁，串行化同一运行内的终态推进。"""
+    with _intro_locks_guard:
+        lock = _intro_locks.get(run_id)
+        if lock is None:
+            if len(_intro_locks) >= _INTRO_LOCKS_MAX:
+                _intro_locks.clear()
+            lock = threading.Lock()
+            _intro_locks[run_id] = lock
+        return lock
+
+
 def on_batch_terminal(
     db: Session,
     batch_id: int,
@@ -319,7 +352,28 @@ def on_batch_terminal(
     batch = db.get(Batch, batch_id)
     if batch is None or batch.workflow_run_id is None:
         return
-    run = db.get(WorkflowRun, batch.workflow_run_id)
+    run_id = batch.workflow_run_id
+    # 同一运行内的多个批次可能同时到达终态；线程锁 + 数据库行锁
+    # 串行化推进，避免并发覆盖节点状态。
+    with _run_intro_lock(run_id):
+        _on_batch_terminal_locked(db, batch_id, run_id, storage, session_factory)
+
+
+def _on_batch_terminal_locked(
+    db: Session,
+    batch_id: int,
+    run_id: int,
+    storage: Storage | None,
+    session_factory,
+) -> None:
+    batch = db.get(Batch, batch_id)
+    if batch is None or batch.workflow_run_id is None:
+        return
+    # 行级锁刷新运行（SQLite 不支持 FOR UPDATE，退化为普通读取）
+    try:
+        run = db.scalar(select(WorkflowRun).where(WorkflowRun.id == run_id).with_for_update())
+    except Exception:  # noqa: BLE001 - 不支持行锁的方言
+        run = db.get(WorkflowRun, run_id)
     if run is None or run.status not in ("running", "paused"):
         return
 
@@ -342,7 +396,7 @@ def on_batch_terminal(
         "table": (task.target_table if task else None),
         "data_source_id": (task.data_source_id if task else None),
     }
-    state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+    state["finished_at"] = utcnow().isoformat(timespec="seconds")
     state["error"] = batch.error
     _save_node_state(run, states)
     db.commit()
@@ -364,16 +418,62 @@ def retry_failed_nodes(
         raise WorkflowError(f"当前状态 {run.status} 不能重跑失败节点")
 
     states = _node_state(run)
+    all_nodes = dag_nodes(expand_foreach(workflow.dag))
     reset = False
-    for node in dag_nodes(expand_foreach(workflow.dag)):
+    # 失败/取消/阻断的节点重新排队
+    failed_ids = set()
+    for node in all_nodes:
         state = states.get(node["id"])
         if state and state.get("status") in ("failed", "cancelled", "blocked"):
             state.update(
-                {"status": "pending", "batch_id": None, "error": None, "finished_at": None}
+                {
+                    "status": "pending",
+                    "batch_id": None,
+                    "error": None,
+                    "finished_at": None,
+                    "outputs": {},
+                    "records": 0,
+                }
             )
+            state.pop("triggered", None)
+            state.pop("gated", None)
+            failed_ids.add(node["id"])
             reset = True
     if not reset:
         raise WorkflowError("没有失败节点可重跑")
+
+    # 失败节点的下游同步重置，避免留下 stale 的 skipped/blocked。
+    # 依赖方向：depends_on 是"本节点等待 dep"；on_error 是"本节点失败时
+    # 触发 target"，方向相反，需要按 target 反查来源节点。
+    error_sources: dict[str, list[str]] = {}
+    for node in all_nodes:
+        for target in node.get("on_error") or []:
+            error_sources.setdefault(target, []).append(node["id"])
+    changed_downstream = True
+    while changed_downstream:
+        changed_downstream = False
+        for node in all_nodes:
+            state = states.get(node["id"])
+            if state is None or node["id"] in failed_ids:
+                continue
+            waiting = list(node.get("depends_on") or [])
+            triggered_by = any(
+                source in failed_ids for source in error_sources.get(node["id"], [])
+            )
+            if any(dep in failed_ids for dep in waiting) or triggered_by:
+                if state.get("status") in ("skipped", "blocked", "pending"):
+                    state.update(
+                        {
+                            "status": "pending",
+                            "batch_id": None,
+                            "error": None,
+                            "finished_at": None,
+                        }
+                    )
+                    state.pop("triggered", None)
+                    state.pop("gated", None)
+                    failed_ids.add(node["id"])
+                    changed_downstream = True
 
     run.status = "running"
     run.error = None
@@ -438,13 +538,13 @@ def _dispatch_ready(
                 if any(dep.get("status") in ("failed", "cancelled", "blocked") for dep in dep_states):
                     state["status"] = "blocked"
                     state["error"] = "上游节点失败"
-                    state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                    state["finished_at"] = utcnow().isoformat(timespec="seconds")
                     changed = True
                     progressed = True
                     continue
                 if any(dep.get("status") == "skipped" for dep in dep_states):
                     state["status"] = "skipped"
-                    state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                    state["finished_at"] = utcnow().isoformat(timespec="seconds")
                     changed = True
                     progressed = True
                     continue
@@ -456,14 +556,14 @@ def _dispatch_ready(
                     except WorkflowError as exc:
                         state["status"] = "failed"
                         state["error"] = str(exc)
-                        state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                        state["finished_at"] = utcnow().isoformat(timespec="seconds")
                         trigger_error_branches(node)
                         changed = True
                         progressed = True
                         continue
                     if not condition_ok:
                         state["status"] = "skipped"
-                        state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                        state["finished_at"] = utcnow().isoformat(timespec="seconds")
                         changed = True
                         progressed = True
                         continue
@@ -472,7 +572,7 @@ def _dispatch_ready(
             if task is None:
                 state["status"] = "failed"
                 state["error"] = "任务不存在"
-                state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                state["finished_at"] = utcnow().isoformat(timespec="seconds")
                 trigger_error_branches(node)
                 changed = True
                 progressed = True
@@ -491,7 +591,7 @@ def _dispatch_ready(
                 )
                 state["batch_id"] = batch.id
                 state["status"] = "running"
-                state["started_at"] = datetime.now().isoformat(timespec="seconds")
+                state["started_at"] = utcnow().isoformat(timespec="seconds")
                 state["finished_at"] = None
                 state["attempts"] = int(state.get("attempts") or 0) + 1
                 state["error"] = None
@@ -505,7 +605,7 @@ def _dispatch_ready(
                 logger.exception("工作流节点 %s 派发失败", node["id"])
                 state["status"] = "failed"
                 state["error"] = str(exc)
-                state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                state["finished_at"] = utcnow().isoformat(timespec="seconds")
                 trigger_error_branches(node)
                 changed = True
                 progressed = True
@@ -567,10 +667,10 @@ def resume_run(
 def terminate_run(db: Session, run: WorkflowRun, *, status: str, error: str | None = None) -> WorkflowRun:
     if run.status in ("success", "partial", "failed", "cancelled"):
         raise WorkflowError(f"运行已结束（{run.status}）")
-    now = datetime.now()
+    now = utcnow()
     run.status = status
     run.error = error
-    run.finished_at = utcnow()
+    run.finished_at = now
 
     states = _node_state(run)
     for state in states.values():
@@ -620,8 +720,6 @@ def scan_timed_out_runs(db: Session, storage: Storage | None = None, session_fac
 
 def _render_params(value: Any, state_map: dict[str, dict[str, Any]]) -> Any:
     """把 `${节点.字段}` 替换成上游节点的输出变量。"""
-    import re
-
     if isinstance(value, str):
         def replacer(match: "re.Match[str]") -> str:
             node_id, key = match.group(1), match.group(2)
@@ -630,7 +728,8 @@ def _render_params(value: Any, state_map: dict[str, dict[str, Any]]) -> Any:
                 return str(outputs[key])
             return match.group(0)
 
-        return re.sub(r"\$\{([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\}", replacer, value)
+        # foreach 展开后的节点 id 含 #（如 fetch#1），这里也要允许
+        return re.sub(r"\$\{([A-Za-z0-9_#]+)\.([A-Za-z0-9_]+)\}", replacer, value)
     if isinstance(value, dict):
         return {key: _render_params(item, state_map) for key, item in value.items()}
     if isinstance(value, list):

@@ -13,6 +13,7 @@ from collector_core.datasource import (
     build_connection_url,
     mask_url,
     test_connection,
+    validate_table_name,
 )
 
 from ..db import get_db
@@ -128,6 +129,22 @@ def create_data_source(payload: DataSourceCreate, db: Session = Depends(get_db))
     return _to_out(data_source)
 
 
+@router.post("/{data_source_id}/test", response_model=DataSourceTestResult)
+def test_existing_data_source(
+    data_source_id: int,
+    db: Session = Depends(get_db),
+) -> DataSourceTestResult:
+    """用已保存的连接信息（含已加密密码）重新测试连通性。"""
+    data_source = _get_data_source(db, data_source_id)
+    secret = None
+    try:
+        secret = decrypt_secret(data_source.secret_encrypted)
+    except Exception:  # noqa: BLE001 - 密钥变更后仍允许测试
+        secret = None
+    ok, message = check_connection(data_source.kind, data_source.conn_json or {}, secret)
+    return DataSourceTestResult(ok=ok, message=message)
+
+
 @router.patch("/{data_source_id}", response_model=DataSourceOut)
 def update_data_source(
     data_source_id: int,
@@ -140,7 +157,15 @@ def update_data_source(
     if "name" in data:
         if not (data["name"] or "").strip():
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "名称不能为空")
-        data_source.name = data["name"].strip()
+        new_name = data["name"].strip()
+        duplicate = db.scalar(
+            select(DataSource).where(
+                DataSource.name == new_name, DataSource.id != data_source_id
+            )
+        )
+        if duplicate is not None:
+            raise HTTPException(status.HTTP_409_CONFLICT, "数据源名称已存在")
+        data_source.name = new_name
     if "description" in data:
         data_source.description = data["description"]
     if "conn" in data:
@@ -183,5 +208,9 @@ def preview_data_source(
     db: Session = Depends(get_db),
 ) -> TablePreview:
     data_source = _get_data_source(db, data_source_id)
+    try:
+        validate_table_name(table)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     data = preview_table(data_source, table, batch_id=batch_id, limit=limit)
     return TablePreview(**data)

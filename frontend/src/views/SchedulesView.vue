@@ -25,7 +25,9 @@
         </template>
       </el-table-column>
       <el-table-column label="下次运行" width="170">
-        <template #default="{ row }">{{ formatTime(row.next_run_at) }}</template>
+        <template #default="{ row }">
+          <span :class="{ muted: !row.enabled }">{{ formatTime(row.next_run_at) }}</span>
+        </template>
       </el-table-column>
       <el-table-column label="上次运行" width="170">
         <template #default="{ row }">{{ formatTime(row.last_run_at) }}</template>
@@ -44,7 +46,15 @@
       </el-table-column>
       <el-table-column label="操作" width="200" fixed="right">
         <template #default="{ row }">
-          <el-button link type="primary" @click="triggerNow(row)">立即运行</el-button>
+          <el-button
+            link
+            type="primary"
+            :disabled="!row.enabled"
+            :title="row.enabled ? '' : '调度已停用，先启用后再触发'"
+            @click="triggerNow(row)"
+          >
+            立即运行
+          </el-button>
           <el-button link @click="toggle(row)">{{ row.enabled ? '停用' : '启用' }}</el-button>
           <el-button link type="danger" @click="remove(row)">删除</el-button>
         </template>
@@ -166,7 +176,7 @@ async function preview() {
       cronHint.value = ''
     }
     if (result.upcoming?.length) {
-      ElMessage.info(`接下来 3 次：${result.upcoming.join(' / ')}`)
+      ElMessage.info(`接下来 3 次：${result.upcoming.map((item) => formatTime(item)).join(' / ')}`)
     }
   } finally {
     previewing.value = false
@@ -183,6 +193,9 @@ async function save() {
   }
   if (!payload.task_id && !payload.workflow_id) {
     return ElMessage.warning(form.target_type === 'task' ? '请选择任务' : '请选择工作流')
+  }
+  if (form.kind === 'once' && !form.expr.trim()) {
+    return ElMessage.warning('请填写一次性调度的运行时间（ISO 格式，如 2026-12-08T09:30:00）')
   }
   saving.value = true
   try {
@@ -207,7 +220,11 @@ async function toggle(row) {
 }
 
 async function remove(row) {
-  await ElMessageBox.confirm('确认删除该调度？', '删除', { type: 'warning' })
+  try {
+    await ElMessageBox.confirm('确认删除该调度？', '删除', { type: 'warning' })
+  } catch {
+    return
+  }
   await api.schedules.remove(row.id)
   ElMessage.success('已删除')
   await load()

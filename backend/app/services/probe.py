@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,28 @@ from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# 子进程环境里剔除的敏感/平台变量前缀与键名
+STRIPPED_PREFIXES = ("COLLECTOR_", "AWS_")
+STRIPPED_KEYS = {
+    "DATABASE_URL",
+    "REDIS_URL",
+    "SECRET_KEY",
+    "COLLECTOR_SECRET_KEY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+}
+
+
+def safe_env() -> dict[str, str]:
+    """裁剪后的子进程环境：保留系统 PATH 等基础变量，剔除平台凭据。"""
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        upper = key.upper()
+        if upper in STRIPPED_KEYS or any(upper.startswith(prefix) for prefix in STRIPPED_PREFIXES):
+            continue
+        env[key] = value
+    return env
 
 
 class CountProbe:
@@ -38,6 +61,8 @@ class CountProbe:
             supported, count = probe_count(self.zip_path, params, timeout=self.timeout)
         except Exception as exc:  # noqa: BLE001 - 探测失败不应中断拆分
             logger.warning("count 探测异常：%s", exc)
+            # 超时或单次异常视为临时失败：返回 None 但不置 unsupported，
+            # 下一个条件仍可尝试探测。
             self.failed.add(key)
             return None
 
@@ -72,6 +97,7 @@ def probe_count(
                 encoding="utf-8",
                 errors="replace",
                 timeout=timeout,
+                env=safe_env(),
             )
         except subprocess.TimeoutExpired:
             logger.warning("count 探测超时（%ss）", timeout)

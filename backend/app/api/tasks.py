@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from collector_core.datasource import normalize_table_name
 
+from ..config import settings
 from ..db import SessionLocal, get_db
 from ..models import Backfill, Batch, DataSource, Task, TaskGroup, TaskPackage
 from ..schemas import (
@@ -24,7 +25,7 @@ from ..schemas import (
     TaskUpdate,
 )
 from ..services.backfill import create_backfill, split_backfill_batches
-from ..services.execution import ExecutionError, create_batch
+from ..services.execution import ExecutionError, assert_package_approved, create_batch
 from ..services.serialize import batch_out
 from ..services.splitting import split_batch_task
 from ..services.tasks import to_task_out, validate_task_params
@@ -45,11 +46,10 @@ def _get_package(db: Session, package_id: int) -> TaskPackage:
     package = db.get(TaskPackage, package_id)
     if package is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"任务包 {package_id} 不存在")
-    if package.status != "approved":
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            f"任务包 {package.name} v{package.version} 尚未审批（当前 {package.status}）",
-        )
+    try:
+        assert_package_approved(package)
+    except ExecutionError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     return package
 
 
@@ -173,7 +173,7 @@ def delete_task(task_id: int, db: Session = Depends(get_db)) -> None:
     active = db.scalar(
         select(func.count())
         .select_from(Batch)
-        .where(Batch.task_id == task_id, Batch.status.in_(("pending", "running", "paused")))
+        .where(Batch.task_id == task_id, Batch.status.in_(("pending", "running", "paused", "splitting")))
     )
     if active:
         raise HTTPException(status.HTTP_409_CONFLICT, "任务有进行中的批次，请先取消")
@@ -303,9 +303,14 @@ def preview_task(
     storage: Storage = Depends(get_storage_dep),
 ) -> PreviewOut:
     task = _get_task(db, task_id)
+    package = task.package
+    try:
+        assert_package_approved(package)
+    except ExecutionError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     params = {**(task.params or {}), **(payload.params or {})}
     try:
-        result = run_trial(task.package, storage, params, limit=payload.limit)
+        result = run_trial(package, storage, params, limit=payload.limit)
     except TrialError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
 

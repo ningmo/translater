@@ -10,11 +10,12 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ..config import settings
 from ..db import SessionLocal, get_db
 from ..models import Batch, Task, Trigger, Workflow
 from ..schemas import HookFireResult, TriggerCreate, TriggerOut, TriggerUpdate
 from ..services.splitting import split_batch_task
-from ..services.triggers import TriggerError, build_trigger_out, fire_trigger
+from ..services.triggers import TriggerError, build_trigger_out_masked, fire_trigger
 from ..storage import Storage, get_storage_dep
 
 router = APIRouter(prefix="/triggers", tags=["触发器"])
@@ -38,8 +39,16 @@ def _target_name(db: Session, trigger: Trigger) -> str | None:
     return None
 
 
-def _out(db: Session, trigger: Trigger) -> TriggerOut:
-    return TriggerOut(**build_trigger_out(trigger, _target_name(db, trigger)))
+def _is_viewer(request: Request) -> bool:
+    return bool(settings.rbac_enabled) and getattr(request.state, "role", None) == "viewer"
+
+
+def _out(db: Session, trigger: Trigger, request: Request) -> TriggerOut:
+    return TriggerOut(
+        **build_trigger_out_masked(
+            trigger, _target_name(db, trigger), viewer=_is_viewer(request)
+        )
+    )
 
 
 def _schedule_split(background_tasks: BackgroundTasks, db: Session, batch_id: int, request: Request, storage: Storage) -> None:
@@ -50,13 +59,13 @@ def _schedule_split(background_tasks: BackgroundTasks, db: Session, batch_id: in
 
 
 @router.get("", response_model=list[TriggerOut])
-def list_triggers(db: Session = Depends(get_db)) -> list[TriggerOut]:
+def list_triggers(request: Request, db: Session = Depends(get_db)) -> list[TriggerOut]:
     triggers = db.scalars(select(Trigger).order_by(Trigger.id.desc())).all()
-    return [_out(db, trigger) for trigger in triggers]
+    return [_out(db, trigger, request) for trigger in triggers]
 
 
 @router.post("", response_model=TriggerOut, status_code=status.HTTP_201_CREATED)
-def create_trigger(payload: TriggerCreate, db: Session = Depends(get_db)) -> TriggerOut:
+def create_trigger(payload: TriggerCreate, request: Request, db: Session = Depends(get_db)) -> TriggerOut:
     if (payload.task_id is None) == (payload.workflow_id is None):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "task_id 与 workflow_id 必须且只能填一个")
 
@@ -89,11 +98,13 @@ def create_trigger(payload: TriggerCreate, db: Session = Depends(get_db)) -> Tri
     db.add(trigger)
     db.commit()
     db.refresh(trigger)
-    return _out(db, trigger)
+    return _out(db, trigger, request)
 
 
 @router.patch("/{trigger_id}", response_model=TriggerOut)
-def update_trigger(trigger_id: int, payload: TriggerUpdate, db: Session = Depends(get_db)) -> TriggerOut:
+def update_trigger(
+    trigger_id: int, payload: TriggerUpdate, request: Request, db: Session = Depends(get_db)
+) -> TriggerOut:
     trigger = _get_trigger(db, trigger_id)
     data = payload.model_dump(exclude_unset=True)
     for field in ("name", "directory", "pattern", "param_name", "params", "enabled"):
@@ -101,7 +112,7 @@ def update_trigger(trigger_id: int, payload: TriggerUpdate, db: Session = Depend
             setattr(trigger, field, data[field])
     db.commit()
     db.refresh(trigger)
-    return _out(db, trigger)
+    return _out(db, trigger, request)
 
 
 @router.delete("/{trigger_id}", status_code=status.HTTP_204_NO_CONTENT)

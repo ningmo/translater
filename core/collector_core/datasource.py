@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import time
 from typing import Any
-from urllib.parse import quote_plus, urlencode
+from urllib.parse import quote, quote_plus, urlencode
 
 from sqlalchemy import create_engine, text
 
@@ -30,8 +30,33 @@ def normalize_table_name(name: str) -> str:
     return name
 
 
+def validate_table_name(name: str) -> str:
+    """校验预览/导出用的表名，允许 schema.table 形式。"""
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("表名不能为空")
+    if "." in name:
+        schema, _, table = name.partition(".")
+        if not schema or not table:
+            raise ValueError("表名格式不合法（示例 schema.table）")
+        if not _IDENTIFIER_RE.match(schema) or not _IDENTIFIER_RE.match(table):
+            raise ValueError("表名只能包含字母、数字与下划线，且不能以数字开头")
+        return name
+    return normalize_table_name(name)
+
+
 def _quote(value: str) -> str:
     return quote_plus(value or "")
+
+
+_HOST_FORBIDDEN_RE = re.compile(r"[\s/?#@]")
+
+
+def _validate_host(host: str, kind: str) -> str:
+    """host 不能含 URL 结构字符或空白，防止注入到连接串里。"""
+    if _HOST_FORBIDDEN_RE.search(host):
+        raise ValueError(f"{kind} 的主机名含有非法字符（不允许空白与 / ? # @）")
+    return host
 
 
 def build_connection_url(kind: str, conn: dict[str, Any], secret: str | None = None) -> str:
@@ -46,7 +71,7 @@ def build_connection_url(kind: str, conn: dict[str, Any], secret: str | None = N
         return ""
 
     if kind == "clickhouse":
-        host = (conn.get("host") or "127.0.0.1").strip()
+        host = _validate_host((conn.get("host") or "127.0.0.1").strip(), "ClickHouse")
         port = int(conn.get("port") or 8123)
         database = (conn.get("database") or "default").strip()
         params = {"database": database}
@@ -58,7 +83,7 @@ def build_connection_url(kind: str, conn: dict[str, Any], secret: str | None = N
         return f"{scheme}://{host}:{port}/?{urlencode(params)}"
 
     if kind == "mongodb":
-        host = (conn.get("host") or "127.0.0.1").strip()
+        host = _validate_host((conn.get("host") or "127.0.0.1").strip(), "MongoDB")
         port = int(conn.get("port") or 27017)
         database = (conn.get("database") or "collector").strip()
         username = (conn.get("username") or "").strip()
@@ -66,7 +91,7 @@ def build_connection_url(kind: str, conn: dict[str, Any], secret: str | None = N
         if secret:
             auth = f"{auth}:{_quote(secret)}"
         auth_part = f"{auth}@" if auth else ""
-        return f"mongodb://{auth_part}{host}:{port}/{database}"
+        return f"mongodb://{auth_part}{host}:{port}/{quote(database, safe='')}"
 
     if kind == "postgresql":
         driver, port = "psycopg", conn.get("port") or 5432
@@ -75,7 +100,7 @@ def build_connection_url(kind: str, conn: dict[str, Any], secret: str | None = N
     else:
         raise ValueError(f"暂不支持的数据源类型：{kind}")
 
-    host = (conn.get("host") or "127.0.0.1").strip()
+    host = _validate_host((conn.get("host") or "127.0.0.1").strip(), kind)
     database = (conn.get("database") or "").strip()
     username = (conn.get("username") or "").strip()
     if not database or not username:
@@ -84,12 +109,37 @@ def build_connection_url(kind: str, conn: dict[str, Any], secret: str | None = N
     auth = _quote(username)
     if secret:
         auth = f"{auth}:{_quote(secret)}"
-    return f"{kind}+{driver}://{auth}@{host}:{int(port)}/{database}"
+    return f"{kind}+{driver}://{auth}@{host}:{int(port)}/{quote(database, safe='')}"
+
+
+_SECRET_QUERY_KEYS = re.compile(
+    r"(password|passwd|secret|token|api_?key|access_?key)", re.IGNORECASE
+)
 
 
 def mask_url(url: str) -> str:
-    """隐藏 URL 中的密码，用于返回给前端。"""
-    return re.sub(r"://([^:/@]+):[^@]*@", r"://\1:***@", url)
+    """隐藏 URL 中的密码（userinfo 与 query 参数），用于返回给前端。"""
+    masked = re.sub(r"://([^:/@]+):[^@]*@", r"://\1:***@", url)
+    scheme, sep, rest = masked.partition("://")
+    if not sep:
+        return masked
+
+    def _mask_query(match: "re.Match[str]") -> str:
+        return match.group(1) + "=***"
+
+    head, qsep, query = rest.partition("?")
+    if qsep:
+        masked_query = re.sub(
+            r"([A-Za-z0-9_-]+)=[^&#]*",
+            lambda m: (
+                _mask_query(m)
+                if _SECRET_QUERY_KEYS.search(m.group(1))
+                else m.group(0)
+            ),
+            query,
+        )
+        return f"{scheme}://{head}?{masked_query}"
+    return masked
 
 
 def test_connection(url: str, *, timeout: float = 5.0) -> tuple[bool, str]:

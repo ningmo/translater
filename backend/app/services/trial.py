@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,28 @@ from typing import Any
 
 from ..models import TaskPackage
 from ..storage import Storage, key_from_uri
+
+# 子进程环境里剔除的敏感/平台变量前缀与键名
+STRIPPED_PREFIXES = ("COLLECTOR_", "AWS_")
+STRIPPED_KEYS = {
+    "DATABASE_URL",
+    "REDIS_URL",
+    "SECRET_KEY",
+    "COLLECTOR_SECRET_KEY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+}
+
+
+def safe_env() -> dict[str, str]:
+    """裁剪后的子进程环境：保留系统 PATH 等基础变量，剔除平台凭据。"""
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        upper = key.upper()
+        if upper in STRIPPED_KEYS or any(upper.startswith(prefix) for prefix in STRIPPED_PREFIXES):
+            continue
+        env[key] = value
+    return env
 
 
 class TrialError(RuntimeError):
@@ -47,6 +70,7 @@ def run_trial(
                 encoding="utf-8",
                 errors="replace",
                 timeout=timeout,
+                env=safe_env(),
             )
         except subprocess.TimeoutExpired as exc:
             raise TrialError(f"试运行超时（{int(timeout)}s）") from exc

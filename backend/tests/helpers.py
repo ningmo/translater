@@ -58,11 +58,12 @@ def build_zip(
     return zip_path
 
 
-def upload(client, zip_path: Path, filename: str = "package.zip"):
+def upload(client, zip_path: Path, filename: str = "package.zip", headers: dict | None = None):
     with zip_path.open("rb") as fh:
         return client.post(
             "/api/packages",
             files={"file": (filename, fh, "application/zip")},
+            headers=headers,
         )
 
 TRANSFORM_MANIFEST = textwrap.dedent(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -21,7 +22,7 @@ from ..models import (
     Worker,
     utcnow,
 )
-from ..security import decrypt_secret
+from ..security import decrypt_secret, sign_checksum
 from .progress import publish_batch_status, publish_progress, publish_shard_status
 from .ready_queue import enqueue_shards, pop_shards
 from .splitting import split_truncated_shard
@@ -40,6 +41,26 @@ ACTIVE_STATUSES = {"pending", "running", "retry_wait", "splitting"}
 
 class ExecutionError(RuntimeError):
     pass
+
+
+def assert_package_approved(package: TaskPackage | None) -> None:
+    """RBAC 开启时复核任务包状态与签名（历史已审批无签名的包保持兼容）。
+
+    api/tasks、api/batches、services/trial 与执行链路共用，防止使用未审批
+    或审批后被篡改的任务包创建/更新任务、试运行或创建批次。
+    """
+    if not settings.rbac_enabled or package is None:
+        return
+    if package.status != "approved":
+        raise ExecutionError(
+            f"任务包 {package.name} v{package.version} 尚未审批（当前 {package.status}）"
+        )
+    if package.signature and not hmac.compare_digest(
+        sign_checksum(package.checksum), package.signature
+    ):
+        raise ExecutionError(
+            f"任务包 {package.name} v{package.version} 校验签名不匹配，可能已被篡改"
+        )
 
 
 # --------------------------------------------------------------------------- 批次
@@ -66,6 +87,7 @@ def create_batch(
         params.update(params_override)
 
     package = task.package
+    assert_package_approved(package)
     is_transform = package is not None and package.type == "transform"
 
     batch = Batch(
@@ -140,7 +162,15 @@ def resume_batch(db: Session, batch: Batch) -> Batch:
     batch.status = "running"
     batch.finished_at = None
     recompute_batch(db, batch)
+    pending_ids = [
+        shard_id
+        for shard_id in db.scalars(
+            select(Shard.id).where(Shard.batch_id == batch.id, Shard.status == "pending")
+        ).all()
+    ]
     db.commit()
+    if pending_ids:
+        enqueue_shards(pending_ids)
     return batch
 
 
@@ -154,11 +184,14 @@ def cancel_batch(db: Session, batch: Batch) -> Batch:
             shard.status = CANCELLED
             shard.finished_at = now
     recompute_batch(db, batch)
+    batch.finished_at = utcnow()
     db.commit()
     return batch
 
 
 def retry_failed_shards(db: Session, batch: Batch) -> Batch:
+    if batch.status in ("splitting", "paused"):
+        raise ExecutionError(f"批次当前状态为 {batch.status}，无法重跑失败分片")
     failed = db.scalars(
         select(Shard).where(Shard.batch_id == batch.id, Shard.status.in_((FAILED, CANCELLED)))
     ).all()
@@ -174,6 +207,7 @@ def retry_failed_shards(db: Session, batch: Batch) -> Batch:
         retry_ids.append(shard.id)
     batch.status = "running"
     batch.finished_at = None
+    batch.error = None
     recompute_batch(db, batch)
     db.commit()
     if retry_ids:
@@ -184,10 +218,12 @@ def retry_failed_shards(db: Session, batch: Batch) -> Batch:
 def recompute_batch(db: Session, batch: Batch) -> None:
     db.flush()  # 让刚新增/修改的分片进入本事务可见范围
     shards = db.scalars(select(Shard).where(Shard.batch_id == batch.id)).all()
-    batch.total_shards = len(shards)
-    batch.done_shards = sum(1 for s in shards if s.status == SUCCESS)
-    batch.failed_shards = sum(1 for s in shards if s.status == FAILED)
-    batch.record_count = sum(s.record_count or 0 for s in shards)
+    # status == "split" 的父分片已由子分片接管，不计入进度统计
+    live = [s for s in shards if s.status != "split"]
+    batch.total_shards = len(live)
+    batch.done_shards = sum(1 for s in live if s.status == SUCCESS)
+    batch.failed_shards = sum(1 for s in live if s.status == FAILED)
+    batch.record_count = sum(s.record_count or 0 for s in live)
 
     if batch.status in ("paused", "cancelled"):
         return
@@ -233,10 +269,13 @@ def next_retry_delay(policy: dict[str, Any] | None, attempt: int) -> int:
 
 def housekeeping(db: Session) -> None:
     """回收心跳超时的分片，并把到期的重试分片重新排队。"""
+    from .alerts import notify_batch
+
     now = utcnow()
     cutoff = now - timedelta(seconds=settings.worker_stale_seconds)
 
     requeued_ids: list[int] = []
+    touched_batches: set[int] = set()
     stale = db.scalars(
         select(Shard).where(
             Shard.status == "running",
@@ -244,10 +283,12 @@ def housekeeping(db: Session) -> None:
         )
     ).all()
     for shard in stale:
-        shard.status = "pending"
-        shard.worker_id = None
-        shard.error_message = "Worker 心跳超时，分片已回收"
-        requeued_ids.append(shard.id)
+        batch = db.get(Batch, shard.batch_id)
+        if batch is not None:
+            touched_batches.add(batch.id)
+        task = db.get(Task, batch.task_id) if batch is not None else None
+        policy = {**DEFAULT_RETRY, **((task.retry_policy if task else None) or {})}
+        max_attempts = int(policy.get("max_attempts", 5))
         attempt = db.scalar(
             select(ShardAttempt)
             .where(ShardAttempt.shard_id == shard.id, ShardAttempt.status == "running")
@@ -257,7 +298,16 @@ def housekeeping(db: Session) -> None:
             attempt.status = "failed"
             attempt.error_trace = "worker heartbeat timeout"
             attempt.finished_at = now
-        batch = db.get(Batch, shard.batch_id)
+        if shard.attempt >= max_attempts:
+            # 已达重试上限：直接失败，不再回收重试
+            shard.status = FAILED
+            shard.finished_at = now
+            shard.error_message = "Worker 心跳超时，且已达到最大重试次数"
+        else:
+            shard.status = "pending"
+            shard.worker_id = None
+            shard.error_message = "Worker 心跳超时，分片已回收"
+            requeued_ids.append(shard.id)
         if batch is not None:
             recompute_batch(db, batch)
 
@@ -289,11 +339,28 @@ def housekeeping(db: Session) -> None:
         batch.status = "failed"
         batch.error = "拆分超时，请重新运行任务"
         batch.finished_at = now
+        touched_batches.add(batch.id)
 
     if stale or due or stale_splits:
         db.commit()
     if requeued_ids:
         enqueue_shards(requeued_ids)
+
+    for batch_id in touched_batches:
+        batch = db.get(Batch, batch_id)
+        if batch is not None and batch.status in TERMINAL_STATUSES:
+            try:
+                notify_batch(db, batch)
+            except Exception:  # noqa: BLE001 - 告警失败不影响回收
+                pass
+            # 工作流批次进入终态后推进下游节点（失败批次同样要推进/联动失败）
+            if batch.workflow_run_id is not None:
+                try:
+                    from .workflow import on_batch_terminal
+
+                    on_batch_terminal(db, batch.id)
+                except Exception:  # noqa: BLE001 - 工作流推进失败不影响回收
+                    pass
 
 
 # --------------------------------------------------------------------------- 派发
@@ -340,6 +407,7 @@ def claim_shards(db: Session, worker: Worker, slots: int) -> list[dict[str, Any]
 
     worker_tags = set(worker.tags or [])
     jobs: list[dict[str, Any]] = []
+    claimed_ids: set[int] = set()
     for shard, batch, task, package in candidates:
         if len(jobs) >= slots:
             break
@@ -365,6 +433,7 @@ def claim_shards(db: Session, worker: Worker, slots: int) -> list[dict[str, Any]
             continue
 
         db.refresh(shard)
+        claimed_ids.add(shard.id)
         running[task.id] = running.get(task.id, 0) + 1
         db.add(
             ShardAttempt(
@@ -378,6 +447,16 @@ def claim_shards(db: Session, worker: Worker, slots: int) -> list[dict[str, Any]
         jobs.append(_build_job(db, shard, batch, task, package))
 
     db.commit()
+    # 从队列弹出但未被领取的分片重新推回，避免丢队列项；只重推本次候选中
+    # 仍然有效待执行的 ID，无效分片（已删除/已终态/批次非 running）不再回队
+    valid_ids = {shard.id for shard, batch, task, _package in candidates}
+    requeue = [
+        sid
+        for sid in queued_ids
+        if sid not in claimed_ids and sid in valid_ids
+    ]
+    if requeue:
+        enqueue_shards(requeue)
     return jobs
 
 
@@ -486,8 +565,11 @@ def record_progress(db: Session, shard: Shard, done: int, checkpoint: dict | Non
     return bool(batch and batch.status in ("paused", "cancelled")) or shard.status == "cancelled"
 
 
-def finish_shard(db: Session, shard: Shard, payload: Any) -> None:
+def finish_shard(db: Session, shard: Shard, payload: Any) -> bool:
+    """落地分片结果。payload.attempt 与当前 running 尝试不匹配时忽略并返回 False。"""
     now = utcnow()
+    if shard.status != "running":
+        return False
     batch = db.get(Batch, shard.batch_id)
     previous_status = batch.status if batch is not None else None
     task = db.get(Task, batch.task_id) if batch else None
@@ -497,6 +579,14 @@ def finish_shard(db: Session, shard: Shard, payload: Any) -> None:
         .where(ShardAttempt.shard_id == shard.id, ShardAttempt.status == "running")
         .order_by(ShardAttempt.id.desc())
     )
+    # attempt 匹配校验：旧 Worker 的迟到上报不得覆盖新尝试的结果
+    requested_attempt = getattr(payload, "attempt", None)
+    if (
+        requested_attempt is not None
+        and last_attempt is not None
+        and requested_attempt != last_attempt.attempt_no
+    ):
+        return False
     previous_records = (last_attempt.records or 0) if last_attempt is not None else 0
     if last_attempt is not None:
         last_attempt.status = payload.status
@@ -516,10 +606,17 @@ def finish_shard(db: Session, shard: Shard, payload: Any) -> None:
 
     if payload.status == "failed" and payload.error_type == "truncated":
         package = task.package if task is not None else None
-        if batch is not None and split_truncated_shard(db, shard, task, package, batch):
+        child_ids = (
+            split_truncated_shard(db, shard, task, package, batch)
+            if batch is not None
+            else []
+        )
+        if child_ids:
             recompute_batch(db, batch)
             db.commit()
-            return
+            # 提交后再入队，避免 Worker 读到未提交的子分片
+            enqueue_shards(child_ids)
+            return True
         shard.status = FAILED
         shard.finished_at = now
         shard.error_message = "结果超过单查询上限，且没有可继续拆分的维度"
@@ -530,7 +627,7 @@ def finish_shard(db: Session, shard: Shard, payload: Any) -> None:
             from .alerts import notify_batch
 
             notify_batch(db, batch)
-        return
+        return True
 
     if payload.status == "success":
         shard.status = SUCCESS
@@ -580,6 +677,7 @@ def finish_shard(db: Session, shard: Shard, payload: Any) -> None:
             from .alerts import notify_batch
 
             notify_batch(db, batch)
+    return True
 
 
 def _upsert_dataset(
@@ -589,6 +687,8 @@ def _upsert_dataset(
     schema_def: dict[str, Any],
     records: int,
 ) -> None:
+    from sqlalchemy.exc import IntegrityError
+
     if task is None or task.data_source_id is None:
         return
     table = task.target_table or f"collector_{task.id}"
@@ -605,10 +705,24 @@ def _upsert_dataset(
             table_name=table,
             schema_def=schema_def,
             schema_version=1,
-            record_count=records,
+            record_count=0,
         )
         db.add(dataset)
-        return
+        try:
+            # savepoint 内 flush：并发插入同一数据集时自动回滚 savepoint
+            # 并重查改为更新已有行（外部事务不受影响）
+            with db.begin_nested():
+                db.flush()
+        except IntegrityError:
+            # 并发写入同一数据集：savepoint 回滚后改为更新已有行
+            dataset = db.scalar(
+                select(Dataset).where(
+                    Dataset.data_source_id == task.data_source_id,
+                    Dataset.table_name == table,
+                )
+            )
+            if dataset is None:
+                return
     previous = dataset.schema_def or {}
     previous_columns = {c.get("name") for c in previous.get("columns", [])}
     incoming_columns = {c.get("name") for c in schema_def.get("columns", [])}

@@ -35,11 +35,12 @@
 
 <script setup>
 import { reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
 
 const router = useRouter()
+const route = useRoute()
 const loading = ref(false)
 const form = reactive({ username: '', password: '' })
 
@@ -54,7 +55,9 @@ async function submit() {
       JSON.stringify({ username: data.username, role: data.role }),
     )
     ElMessage.success('登录成功')
-    router.push('/')
+    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
+    // 仅允许站内相对路径，拦截 '//'、'http://' 等开放重定向
+    router.push(redirect.startsWith('/') && !redirect.startsWith('//') ? redirect : '/')
   } finally {
     loading.value = false
   }

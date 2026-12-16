@@ -33,7 +33,7 @@
         <el-input v-model="form.name" placeholder="例如：生产 MySQL" />
       </el-form-item>
       <el-form-item label="类型">
-        <el-select v-model="form.kind" style="width: 100%">
+        <el-select v-model="form.kind" style="width: 100%" @change="onKindChange">
           <el-option v-for="(meta, key) in KINDS" :key="key" :label="meta.label" :value="key" />
         </el-select>
       </el-form-item>
@@ -83,6 +83,26 @@ const KINDS = {
       { key: 'username', label: '用户名' },
     ],
   },
+  clickhouse: {
+    label: 'ClickHouse',
+    password: true,
+    fields: [
+      { key: 'host', label: '主机', placeholder: '127.0.0.1' },
+      { key: 'port', label: '端口', placeholder: '8123' },
+      { key: 'database', label: '数据库', placeholder: 'default' },
+      { key: 'username', label: '用户名', placeholder: 'default' },
+    ],
+  },
+  mongodb: {
+    label: 'MongoDB',
+    password: true,
+    fields: [
+      { key: 'host', label: '主机', placeholder: '127.0.0.1' },
+      { key: 'port', label: '端口', placeholder: '27017' },
+      { key: 'database', label: '数据库', placeholder: 'collector' },
+      { key: 'username', label: '用户名' },
+    ],
+  },
 }
 
 const items = ref([])
@@ -99,6 +119,12 @@ function kindLabel(kind) {
   return KINDS[kind]?.label || kind
 }
 
+function defaultConn(kind) {
+  const conn = {}
+  for (const field of KINDS[kind]?.fields || []) conn[field.key] = ''
+  return conn
+}
+
 async function load() {
   loading.value = true
   try {
@@ -109,8 +135,14 @@ async function load() {
 }
 
 function openCreate() {
-  Object.assign(form, { name: '', kind: 'sqlite', description: '', conn: {}, password: '' })
+  Object.assign(form, { name: '', kind: 'sqlite', description: '', conn: defaultConn('sqlite'), password: '' })
   dialogVisible.value = true
+}
+
+// 切换类型时清空连接信息，避免把上一类型的字段值带进新类型
+function onKindChange(kind) {
+  form.conn = defaultConn(kind)
+  form.password = ''
 }
 
 async function testForm() {
@@ -128,7 +160,7 @@ async function save() {
   if (!form.name.trim()) return ElMessage.warning('请填写名称')
   saving.value = true
   try {
-    await api.datasources.create({ ...form })
+    await api.datasources.create({ ...form, conn: { ...form.conn } })
     dialogVisible.value = false
     ElMessage.success('已保存')
     await load()
@@ -138,13 +170,22 @@ async function save() {
 }
 
 async function testExisting(row) {
-  const result = await api.datasources.test({ kind: row.kind, conn: row.conn, password: null })
-  if (result.ok) ElMessage.success(result.message)
-  else ElMessage.error(result.message)
+  try {
+    // 用已保存的连接信息（含解密后的密码）在服务端重测，不在前端拼装
+    const result = await api.datasources.testExisting(row.id)
+    if (result.ok) ElMessage.success(result.message)
+    else ElMessage.error(result.message)
+  } catch {
+    /* 错误提示由拦截器统一处理 */
+  }
 }
 
 async function remove(row) {
-  await ElMessageBox.confirm(`确认删除数据源「${row.name}」？`, '删除', { type: 'warning' })
+  try {
+    await ElMessageBox.confirm(`确认删除数据源「${row.name}」？`, '删除', { type: 'warning' })
+  } catch {
+    return
+  }
   await api.datasources.remove(row.id)
   ElMessage.success('已删除')
   await load()

@@ -13,3 +13,14 @@ backend/.pytest_cache
 **/__pycache__
 **/*.egg-info
 **/.pytest_cache
+# 本地私有配置与运行产物，严禁进入镜像
+**/.env
+**/.env.*
+!.env.example
+!deploy/.env.example
+*.db
+*.sqlite3
+*.log
+.mock.log
+.cache
+data/

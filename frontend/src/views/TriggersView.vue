@@ -64,7 +64,13 @@
       <el-form-item label="目标类型">
         <el-radio-group v-model="form.target_type">
           <el-radio-button value="task">任务</el-radio-button>
-          <el-radio-button value="workflow">工作流</el-radio-button>
+          <el-radio-button
+            value="workflow"
+            :disabled="form.kind === 'file'"
+            :title="form.kind === 'file' ? '文件触发器只能绑定任务' : ''"
+          >
+            工作流
+          </el-radio-button>
         </el-radio-group>
       </el-form-item>
       <el-form-item label="目标">
@@ -180,10 +186,16 @@ async function save() {
     } catch {
       return ElMessage.warning('静态参数不是合法 JSON')
     }
+    if (params === null || typeof params !== 'object' || Array.isArray(params)) {
+      return ElMessage.warning('静态参数必须是 JSON 对象，例如 {"keyword": "demo"}')
+    }
   }
 
   if (form.kind === 'file' && !form.directory.trim()) {
     return ElMessage.warning('请填写监听目录')
+  }
+  if (form.kind === 'file' && form.target_type !== 'task') {
+    return ElMessage.warning('文件触发器只能绑定任务')
   }
 
   saving.value = true
@@ -228,7 +240,11 @@ async function copyUrl(row) {
 }
 
 async function remove(row) {
-  await ElMessageBox.confirm(`确认删除触发器「${row.name}」？`, '删除', { type: 'warning' })
+  try {
+    await ElMessageBox.confirm(`确认删除触发器「${row.name}」？`, '删除', { type: 'warning' })
+  } catch {
+    return
+  }
   await api.triggers.remove(row.id)
   ElMessage.success('已删除')
   await load()

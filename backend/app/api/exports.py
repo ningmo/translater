@@ -7,6 +7,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..db import SessionLocal, get_db
@@ -61,10 +62,10 @@ def create_export(
 
     factory = getattr(request.app.state, "session_factory", SessionLocal)
     if payload.wait:
-        run_export_job(job.id, factory, storage)
+        run_export_job(job.id, factory, storage, limit=payload.limit)
         db.refresh(job)
     else:
-        background_tasks.add_task(run_export_job, job.id, factory, storage)
+        background_tasks.add_task(run_export_job, job.id, factory, storage, limit=payload.limit)
     return _job_out(job)
 
 
@@ -79,10 +80,25 @@ def get_export(job_id: int, db: Session = Depends(get_db)) -> ExportJobOut:
 @router.get("/exports/download")
 def download_export(
     key: str,
+    db: Session = Depends(get_db),
     storage: Storage = Depends(get_storage_dep),
 ) -> StreamingResponse:
-    if ".." in key or key.startswith("/"):
+    # 严格校验：只允许 exports/ 前缀下的相对路径
+    if not key.startswith("exports/") or not key[len("exports/"):]:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "非法路径")
+    if any(marker in key for marker in ("..", "\\", ":")):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "非法路径")
+    if key != key.replace("\\", "/") or Path(key).is_absolute():
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "非法路径")
+    # 拒绝控制字符与空字节，防止日志/存储层注入
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in key):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "非法路径")
+    # 必须精确对应一条真实存在的导出任务，防止越权遍历存储
+    referenced = db.scalar(
+        select(func.count()).select_from(ExportJob).where(ExportJob.file_uri == storage.uri(key))
+    )
+    if not referenced:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "导出文件不存在或已过期")
     if not storage.exists(key):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "导出文件不存在或已过期")
 

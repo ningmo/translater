@@ -47,6 +47,8 @@ async function load() {
   loading.value = true
   try {
     items.value = await api.workers.list()
+  } catch {
+    /* 轮询失败静默，下一轮重试 */
   } finally {
     loading.value = false
   }

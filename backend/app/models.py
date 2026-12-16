@@ -22,6 +22,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     text,
+    true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -154,7 +155,9 @@ class Schedule(TimestampMixin, Base):
     expr: Mapped[str] = mapped_column(String(128), nullable=False)
     next_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     last_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
-    skip_if_running: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    skip_if_running: Mapped[bool] = mapped_column(
+        Boolean, default=True, nullable=False, server_default=true()
+    )
     last_batch_id: Mapped[Optional[int]] = mapped_column(BigInteger)
     last_status: Mapped[Optional[str]] = mapped_column(String(255))
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)

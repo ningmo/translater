@@ -8,7 +8,6 @@ import json
 import logging
 import tempfile
 import uuid
-from datetime import date, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator
 
@@ -27,14 +26,6 @@ logger = logging.getLogger(__name__)
 
 class ExportError(ValueError):
     pass
-
-
-def _jsonable(value: Any) -> Any:
-    if isinstance(value, (datetime, date)):
-        return value.isoformat(sep=" ")
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value
 
 
 def iter_rows(data_source: DataSource, table: str, batch_id: int | None, limit: int | None) -> Iterator[dict[str, Any]]:
@@ -71,11 +62,18 @@ def _write_csv(rows: Iterator[dict[str, Any]], handle: BinaryIO) -> int:
     text = io.TextIOWrapper(handle, encoding="utf-8-sig", newline="", errors="replace")
     writer = csv.writer(text)
     header: list[str] | None = None
+    known: set[str] = set()
     count = 0
     for row in rows:
         if header is None:
             header = _columns_of([row])
+            known = set(header)
             writer.writerow(header)
+        # 后续行出现新列时动态扩展表头列集合；数据区中间不重复写表头行
+        new_keys = [key for key in row if key not in known]
+        if new_keys and header is not None:
+            header = header + new_keys
+            known.update(new_keys)
         writer.writerow([row.get(column, "") for column in header])
         count += 1
     text.detach()  # 交给调用方关闭底层句柄
@@ -102,11 +100,18 @@ def _write_xlsx(rows: Iterator[dict[str, Any]], handle: BinaryIO) -> int:
     workbook = Workbook(write_only=True)
     sheet = workbook.create_sheet("data")
     header: list[str] | None = None
+    known: set[str] = set()
     count = 0
     for row in rows:
         if header is None:
             header = _columns_of([row])
+            known = set(header)
             sheet.append(header)
+        # 后续行出现新列时动态扩展列集合；数据区中间不重复写表头行
+        new_keys = [key for key in row if key not in known]
+        if new_keys and header is not None:
+            header = header + new_keys
+            known.update(new_keys)
         sheet.append([row.get(column, "") for column in header])
         count += 1
     workbook.save(handle)
@@ -129,8 +134,10 @@ def _write_parquet(rows: Iterator[dict[str, Any]], handle: BinaryIO) -> int:
         nonlocal writer, count
         if not chunk:
             return
-        assert columns is not None
-        normalized = [{column: row.get(column) for column in columns} for row in chunk]
+        # 固定使用首批确定的列投影对齐；后续 chunk 的新列丢弃，
+        # 否则 ParquetWriter 固定 schema 下写入不同 schema 的表会崩
+        chunk_columns = columns or _columns_of(chunk)
+        normalized = [{column: row.get(column) for column in chunk_columns} for row in chunk]
         table = pa.Table.from_pylist(normalized)
         if writer is None:
             writer = pq.ParquetWriter(handle, table.schema)
@@ -171,7 +178,7 @@ def create_export_job(db: Session, batch_id: int, fmt: str) -> ExportJob:
     return job
 
 
-def run_export_job(job_id: int, session_factory, storage: Storage) -> None:
+def run_export_job(job_id: int, session_factory, storage: Storage, limit: int | None = None) -> None:
     """后台执行导出：流式写临时文件，再上传对象存储。"""
     db = session_factory()
     try:
@@ -193,7 +200,7 @@ def run_export_job(job_id: int, session_factory, storage: Storage) -> None:
             raise ExportError("数据源不存在")
 
         table = task.target_table or f"collector_{task.id}"
-        rows = iter_rows(data_source, table, batch.id, None)
+        rows = iter_rows(data_source, table, batch.id, limit)
         suffix = "xlsx" if job.format == "xlsx" else job.format
         key = f"exports/{utcnow():%Y%m%d}/{uuid.uuid4().hex}.{suffix}"
 

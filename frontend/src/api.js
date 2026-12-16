@@ -24,6 +24,12 @@ http.interceptors.response.use(
     }
     if (error.response?.status === 401) message = '未授权：请登录或检查访问令牌'
     else if (typeof detail === 'string') message = detail
+    else if (Array.isArray(detail)) {
+      // FastAPI 422 校验错误：detail 是 [{loc, msg, type}] 数组
+      const first = detail.find((item) => item?.msg) || detail[0]
+      const field = first?.loc?.slice(1).join('.') || ''
+      message = field ? `参数 ${field}：${first.msg}` : '请求参数校验失败'
+    }
     else if (detail?.errors?.length) message = `${detail.message || '请求失败'}：${detail.errors.join('；')}`
     else if (detail?.message) message = detail.message
     else message = error.message || '请求失败'
@@ -32,8 +38,13 @@ http.interceptors.response.use(
   },
 )
 
+export { http }
+
 export const api = {
   // 分组
+  health: {
+    get: () => http.get('/health'),
+  },
   groups: {
     list: () => http.get('/groups'),
     create: (data) => http.post('/groups', data),
@@ -62,6 +73,7 @@ export const api = {
     upload: (file) => uploadFile('/packages', file),
     remove: (id) => http.delete(`/packages/${id}`),
     downloadUrl: (id) => `/api/packages/${id}/download`,
+    download: (id) => downloadFile(`/api/packages/${id}/download`, `package-${id}.zip`),
   },
   // 数据源
   datasources: {
@@ -70,6 +82,7 @@ export const api = {
     update: (id, data) => http.patch(`/datasources/${id}`, data),
     remove: (id) => http.delete(`/datasources/${id}`),
     test: (data) => http.post('/datasources/test', data),
+    testExisting: (id) => http.post(`/datasources/${id}/test`),
     preview: (id, params) => http.get(`/datasources/${id}/preview`, { params }),
   },
   // 任务
@@ -153,10 +166,70 @@ function uploadFile(path, file) {
   return http.post(path, form, { headers: { 'Content-Type': 'multipart/form-data' } })
 }
 
+/** 带鉴权头的下载：fetch + blob 触发浏览器保存（download_url 直接 <a> 打开会丢 token）。 */
+export async function downloadFile(url, fallbackName = 'download') {
+  const userToken = localStorage.getItem('collector_user_token')
+  const token = localStorage.getItem('collector_token')
+  const headers = {}
+  if (userToken) headers.Authorization = `Bearer ${userToken}`
+  else if (token) headers['X-API-Token'] = token
+  const response = await fetch(url, { headers })
+  if (!response.ok) {
+    let detail = ''
+    try {
+      const data = await response.json()
+      detail = typeof data?.detail === 'string' ? data.detail : ''
+    } catch {
+      /* 非 JSON 响应体 */
+    }
+    throw new Error(detail || `下载失败（${response.status}）`)
+  }
+  const disposition = response.headers.get('Content-Disposition') || ''
+  const star = /filename\*=UTF-8''([^;]+)/i.exec(disposition)
+  const plain = /filename="?([^";]+)"?/i.exec(disposition)
+  let filename = fallbackName
+  if (star) filename = decodeURIComponent(star[1])
+  else if (plain) filename = plain[1]
+  const blob = await response.blob()
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(blob)
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000)
+}
+
+/** 订阅批次进度 SSE（EventSource 无法带 header，token 走 query）。 */
+export function subscribeEvents(batchId, { onopen, onmessage, onerror } = {}) {
+  const source = new EventSource(eventsUrlWithToken(batchId))
+  if (onopen) source.onopen = onopen
+  if (onmessage) source.onmessage = onmessage
+  if (onerror) source.onerror = onerror
+  return source
+}
+
+function eventsUrlWithToken(batchId) {
+  const userToken = localStorage.getItem('collector_user_token')
+  const token = localStorage.getItem('collector_token')
+  const suffix = userToken
+    ? `?token=${encodeURIComponent(userToken)}&token_kind=user`
+    : token
+      ? `?token=${encodeURIComponent(token)}&token_kind=service`
+      : ''
+  return `/api/batches/${batchId}/events${suffix}`
+}
+
 export function formatTime(value) {
   if (!value) return '-'
-  const date = new Date(value.endsWith?.('Z') ? value : `${value}Z`)
-  if (Number.isNaN(date.getTime())) return value
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime())
+      ? '-'
+      : value.toLocaleString('zh-CN', { hour12: false })
+  }
+  const text = String(value)
+  const date = new Date(/[zZ]$|[+-]\d{2}:?\d{2}$/.test(text) ? text : `${text}Z`)
+  if (Number.isNaN(date.getTime())) return text
   return date.toLocaleString('zh-CN', { hour12: false })
 }
 
@@ -187,4 +260,5 @@ export const STATUS_TYPES = {
   partial: 'warning',
   failed: 'danger',
   cancelled: 'info',
+  splitting: 'warning',
 }

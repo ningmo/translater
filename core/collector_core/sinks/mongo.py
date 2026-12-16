@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
 from ..schema import TableSchema
@@ -51,7 +51,7 @@ class MongoSink(Sink):
         if self.schema is None:
             self.ensure_schema(schema)
 
-        now = datetime.now().isoformat(timespec="seconds")
+        now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
         documents = []
         for record in records:
             document = {key: _normalize(value) for key, value in record.items() if isinstance(key, str)}

@@ -276,8 +276,8 @@ function openEdit(row) {
       depends_on: [...(node.depends_on || [])],
       on_error: [...(node.on_error || [])],
       when: node.when || '',
-      foreach: node.foreach ? node.foreach.split(',').map((item) => item.trim()).filter(Boolean) : null,
-      foreach_param: node.foreach_param || null,
+      foreach: Array.isArray(node.foreach) ? node.foreach.join(', ') : (node.foreach || ''),
+      foreach_param: node.foreach_param || '',
       params_override: node.params_override || {},
     })),
   })
@@ -295,6 +295,7 @@ function removeNode(index) {
   const [removed] = form.nodes.splice(index, 1)
   for (const node of form.nodes) {
     node.depends_on = node.depends_on.filter((dep) => dep !== removed.id)
+    node.on_error = (node.on_error || []).filter((dep) => dep !== removed.id)
   }
 }
 
@@ -304,17 +305,22 @@ async function save() {
   if (form.nodes.some((node) => !node.task_id)) return ElMessage.warning('每个节点都要选择任务')
 
   const dag = {
-    nodes: form.nodes.map((node) => ({
-      id: node.id,
-      task_id: node.task_id,
-      alias: node.alias || null,
-      depends_on: node.depends_on,
-      on_error: node.on_error || [],
-      when: node.when || null,
-      foreach: node.foreach || null,
-      foreach_param: node.foreach_param || null,
-      params_override: node.params_override || {},
-    })),
+    nodes: form.nodes.map((node) => {
+      const foreachList = Array.isArray(node.foreach)
+        ? node.foreach
+        : String(node.foreach || '').split(',').map((s) => s.trim()).filter(Boolean)
+      return {
+        id: node.id,
+        task_id: node.task_id,
+        alias: node.alias || null,
+        depends_on: node.depends_on,
+        on_error: node.on_error || [],
+        when: node.when || null,
+        foreach: foreachList.length ? foreachList : null,
+        foreach_param: node.foreach_param || null,
+        params_override: node.params_override || {},
+      }
+    }),
   }
 
   saving.value = true
@@ -416,14 +422,20 @@ async function retryFailed() {
   try {
     runDetail.value = await api.workflows.retryFailed(runDetail.value.id)
     ElMessage.success('已重跑失败节点')
+    await loadRunTimeline(runDetail.value.id)
     await refreshRuns()
+    startRunTimer()
   } finally {
     retrying.value = false
   }
 }
 
 async function removeWorkflow(row) {
-  await ElMessageBox.confirm(`确认删除工作流「${row.name}」？`, '删除', { type: 'warning' })
+  try {
+    await ElMessageBox.confirm(`确认删除工作流「${row.name}」？`, '删除', { type: 'warning' })
+  } catch {
+    return
+  }
   await api.workflows.remove(row.id)
   ElMessage.success('已删除')
   await load()

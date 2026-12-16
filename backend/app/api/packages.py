@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hmac
+import re
 import tempfile
+import urllib.parse
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
@@ -62,8 +65,8 @@ def inspect_package(file: UploadFile = File(...)) -> ManifestPreview:
     """上传前预览：解包校验 manifest，不落库。"""
     with tempfile.TemporaryDirectory(prefix="pkg-preview-") as tmp:
         zip_path = Path(tmp) / "preview.zip"
-        size = spool_upload(file, zip_path, settings.max_upload_bytes)
         try:
+            size = spool_upload(file, zip_path, settings.max_upload_bytes)
             manifest, file_count = inspect_archive(zip_path)
         except PackageImportError as exc:
             detail = {"message": str(exc), "errors": exc.errors} if exc.errors else str(exc)
@@ -103,7 +106,7 @@ def _require_admin(request: Request) -> None:
     if not settings.rbac_enabled:
         return
     role = getattr(request.state, "role", None)
-    if role not in ("admin", "service"):
+    if role != "admin":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "需要管理员权限")
 
 
@@ -156,10 +159,17 @@ def download_package(
             handle.close()
 
     filename = f"{package.name}-{package.version}.zip"
+    # ASCII filename 清洗掉引号/控制字符/非 ASCII，防止 header 注入；原名保留在 filename*
+    ascii_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "package.zip"
+    quoted = urllib.parse.quote(filename)
     return StreamingResponse(
         iter_file(),
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": (
+                f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quoted}"
+            )
+        },
     )
 
 

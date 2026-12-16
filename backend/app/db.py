@@ -41,9 +41,15 @@ if settings.database_url.startswith("sqlite"):
     from sqlalchemy import event
 
     @event.listens_for(engine, "connect")
-    def _sqlite_enable_foreign_keys(dbapi_connection, _record):  # pragma: no cover - 驱动回调
+    def _sqlite_pragmas(dbapi_connection, _record):  # pragma: no cover - 驱动回调
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        # 文件库开启 WAL 并放宽锁等待，缓解多线程写冲突（内存库不支持 WAL）
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL")
+        except Exception:  # noqa: BLE001 - 内存库/只读连接不适用
+            pass
+        cursor.execute("PRAGMA busy_timeout=8000")
         cursor.close()
 
 

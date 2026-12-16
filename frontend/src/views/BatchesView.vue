@@ -111,7 +111,7 @@
         </el-button>
         <el-dropdown @command="exportAs">
           <el-button type="primary" plain>
-            导出数据<el-icon style="margin-left: 4px"><arrow-down /></el-icon>
+            导出数据<el-icon style="margin-left: 4px"><ArrowDown /></el-icon>
           </el-button>
           <template #dropdown>
             <el-dropdown-menu>
@@ -192,6 +192,11 @@
       <el-table-column label="开始" width="165">
         <template #default="{ row }">{{ formatTime(row.started_at) }}</template>
       </el-table-column>
+      <el-table-column label="日志" width="90">
+        <template #default="{ row }">
+          <el-button link type="primary" @click="openLog(row)">查看日志</el-button>
+        </template>
+      </el-table-column>
       <el-table-column label="错误" min-width="200">
         <template #default="{ row }">
           <el-popover v-if="row.error_trace" placement="left" width="520" trigger="click">
@@ -234,10 +239,11 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { api, formatTime, STATUS_LABELS, STATUS_TYPES } from '../api'
+import { ArrowDown } from '@element-plus/icons-vue'
+import { api, downloadFile, formatTime, STATUS_LABELS, STATUS_TYPES, subscribeEvents } from '../api'
 import Gantt from '../components/Gantt.vue'
 
 const route = useRoute()
@@ -335,36 +341,40 @@ async function openDetail(row) {
 
 function subscribe(batchId) {
   unsubscribe()
-  eventSource = new EventSource(api.eventsUrl(batchId))
-  eventSource.onopen = () => {
-    live.value = true
+  eventSource = subscribeEvents(batchId, {
+    onopen: () => {
+      live.value = true
+    },
+    onmessage: handleEvent,
+    onerror: () => {
+      live.value = false
+    },
+  })
+}
+
+function handleEvent(message) {
+  let event
+  try {
+    event = JSON.parse(message.data)
+  } catch {
+    return
   }
-  eventSource.onmessage = (message) => {
-    try {
-      const event = JSON.parse(message.data)
-    } catch {
-      return
+  if (event.type === 'progress' && detail.value) {
+    const shard = findShard(detail.value, event.shard_id)
+    if (shard) shard.record_count = event.data.done
+    if (detail.value) detail.value.record_count = Math.max(detail.value.record_count || 0, sumRecords(detail.value))
+    if (detailVisible.value) refreshSoft()
+  } else if (event.type === 'shard' && detail.value) {
+    const shard = findShard(detail.value, event.shard_id)
+    if (shard) shard.status = event.data.status
+    refreshSoft()
+  } else if (event.type === 'batch' && detail.value) {
+    detail.value.status = event.data.status
+    detail.value.record_count = event.data.record_count
+    if (!['pending', 'running', 'paused', 'retry_wait', 'splitting'].includes(event.data.status)) {
+      unsubscribe()
+      stopTimer()
     }
-    const event = JSON.parse(message.data)
-    if (event.type === 'progress' && detail.value) {
-      const shard = findShard(detail.value, event.shard_id)
-      if (shard) shard.record_count = event.data.done
-      if (detail.value) detail.value.record_count = Math.max(detail.value.record_count || 0, sumRecords(detail.value))
-      detailVisible.value && refreshSoft()
-    } else if (event.type === 'shard' && detail.value) {
-      const shard = findShard(detail.value, event.shard_id)
-      if (shard) shard.status = event.data.status
-      refreshSoft()
-    } else if (event.type === 'batch' && detail.value) {
-      detail.value.status = event.data.status
-      detail.value.record_count = event.data.record_count
-      if (!['pending', 'running', 'paused', 'retry_wait', 'splitting'].includes(event.data.status)) {
-        unsubscribe()
-      }
-    }
-  }
-  eventSource.onerror = () => {
-    live.value = false
   }
 }
 
@@ -381,13 +391,11 @@ function findShard(root, shardId) {
 }
 
 function sumRecords(root) {
+  // 直接基于扁平数组累加：'split' 状态分片只是壳（记录数落在子分片上），
+  // 非 split 分片（含任意深度动态拆分产物）全部计入，不会重复计数
   let total = 0
   for (const shard of root.shards || []) {
-    if (shard.status === 'success') total += shard.record_count
-    else {
-      total += shard.record_count
-      for (const child of shard.children || []) total += child.record_count || 0
-    }
+    if (shard.status !== 'split') total += shard.record_count || 0
   }
   return total
 }
@@ -422,7 +430,10 @@ function startTimer() {
   timer = setInterval(async () => {
     if (!detailVisible.value || !detail.value) return
     await refreshDetail(detail.value.id)
-    if (!['pending', 'running', 'paused', 'retry_wait'].includes(detail.value.status)) stopTimer()
+    if (!['pending', 'running', 'paused', 'retry_wait', 'splitting'].includes(detail.value.status)) {
+      stopTimer()
+      unsubscribe()
+    }
     await load()
   }, 2500)
 }
@@ -487,6 +498,16 @@ async function openPreview() {
 onMounted(async () => {
   await Promise.all([load(), loadTasks()])
 })
+
+// 关闭详情弹窗时立即停止轮询与 SSE，避免后台空转
+watch(detailVisible, (visible) => {
+  if (!visible) {
+    stopTimer()
+    unsubscribe()
+    detail.value = null
+  }
+})
+
 async function exportAs(format) {
   const batchId = detail.value.id
   const message = ElMessage({ message: `正在导出 ${format.toUpperCase()}…`, type: 'info', duration: 0 })
@@ -502,13 +523,11 @@ async function exportAs(format) {
       ElMessage.error(job.error || '导出失败')
       return
     }
-    ElMessage.success(`已导出 ${job.rows} 行，开始下载`)
-    const link = document.createElement('a')
-    link.href = job.download_url
-    link.download = ''
-    link.click()
+    await downloadFile(job.download_url, `${batchId}.${format}`)
+    ElMessage.success(`已导出 ${job.rows} 行`)
   } catch (error) {
     message.close()
+    ElMessage.error(error?.message || '导出失败')
   }
 }
 

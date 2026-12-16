@@ -162,7 +162,10 @@ def main(argv: list[str] | None = None) -> int:
                 ctx.estimated_total = checkpoint["total"]
 
             if is_transform:
+                # 续跑时输入偏移作为 input_count 初值，保证 checkpoint 与
+                # 已写入行数保持一致（否则中断后 offset 会回退重复写入）
                 offset = int((checkpoint or {}).get("input_offset") or 0)
+                state["input_count"] = offset
                 records_in = _counting(_iter_input(job, offset), state)
                 iterator = agent.process(ctx, records_in, dict(checkpoint))
             else:

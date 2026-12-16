@@ -13,6 +13,7 @@ dependencies = [
   "pymysql>=1.1",
   "psycopg[binary]>=3.2",
   "pymongo>=4.0",
+  "filelock>=3.12",
 ]
 
 [project.scripts]

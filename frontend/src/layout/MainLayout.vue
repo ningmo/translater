@@ -20,7 +20,7 @@
           <span>{{ item.label }}</span>
         </router-link>
       </nav>
-      <div class="sidebar-foot">v0.1 · 阶段 2 / 3</div>
+      <div class="sidebar-foot">Collector Platform</div>
     </aside>
 
     <main class="main">
@@ -55,25 +55,38 @@ import { useRoute } from 'vue-router'
 import { Bell, Coin, Connection, Cpu, Files, FolderOpened, Key, Link, List, Share, Timer, User as UserIcon } from '@element-plus/icons-vue'
 import { api } from '../api'
 
+function readStoredUser() {
+  try {
+    return JSON.parse(localStorage.getItem('collector_user') || 'null')
+  } catch {
+    localStorage.removeItem('collector_user')
+    return null
+  }
+}
+
 const route = useRoute()
 const onlineWorkers = ref(0)
 const hasToken = ref(Boolean(localStorage.getItem('collector_token')))
+const user = ref(readStoredUser())
 
 async function setToken() {
-  const { value } = await ElMessageBox.prompt('设置平台访问令牌（留空表示清除）', '访问令牌', {
-    inputValue: localStorage.getItem('collector_token') || '',
-    inputPlaceholder: 'COLLECTOR_AUTH_TOKEN',
-    confirmButtonText: '保存',
-    cancelButtonText: '取消',
-  })
-  if (value) localStorage.setItem('collector_token', value)
-  else localStorage.removeItem('collector_token')
-  hasToken.value = Boolean(value)
-  ElMessage.success('已保存，正在刷新')
-  setTimeout(() => location.reload(), 400)
+  try {
+    const { value } = await ElMessageBox.prompt('设置平台访问令牌（留空表示清除）', '访问令牌', {
+      inputValue: localStorage.getItem('collector_token') || '',
+      inputPlaceholder: 'COLLECTOR_AUTH_TOKEN',
+      confirmButtonText: '保存',
+      cancelButtonText: '取消',
+    })
+    if (value) localStorage.setItem('collector_token', value)
+    else localStorage.removeItem('collector_token')
+    hasToken.value = Boolean(value)
+    ElMessage.success('已保存，正在刷新')
+    setTimeout(() => location.reload(), 400)
+  } catch {
+    /* 用户取消 */
+  }
 }
 
-const user = ref(JSON.parse(localStorage.getItem('collector_user') || 'null'))
 const items = computed(() => {
   const base = [
   { path: '/tasks', label: '任务', icon: List },
@@ -110,8 +123,25 @@ async function refreshWorkers() {
   }
 }
 
+/** 用服务端会话校准本地缓存的用户信息（角色/停用变化后立即生效）。 */
+async function refreshUser() {
+  if (!localStorage.getItem('collector_user_token')) return
+  try {
+    const me = await api.auth.me()
+    const next = { username: me.username, role: me.role }
+    const cached = user.value
+    if (!cached || cached.username !== next.username || cached.role !== next.role) {
+      localStorage.setItem('collector_user', JSON.stringify(next))
+      user.value = next
+    }
+  } catch {
+    /* 401 时拦截器已处理跳转 */
+  }
+}
+
 onMounted(() => {
   refreshWorkers()
+  refreshUser()
   timer = setInterval(refreshWorkers, 10000)
 })
 onBeforeUnmount(() => clearInterval(timer))

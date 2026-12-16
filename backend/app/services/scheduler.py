@@ -12,7 +12,9 @@ import os
 import socket
 import threading
 import time
-from datetime import datetime, timedelta
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from croniter import croniter
@@ -56,9 +58,8 @@ def parse_next_run(kind: str, expr: str, *, base: datetime | None = None) -> dat
         except ValueError as exc:
             raise ScheduleError(f"时间格式不合法：{expr}（示例 2026-12-08T09:30:00）") from exc
         if moment.tzinfo is not None:
-            moment = moment.astimezone(tzinfo=None) - timedelta(
-                hours=moment.utcoffset().total_seconds() / 3600
-            )
+            # 带时区的时间要换算成 UTC naive，而不是简单丢弃 tzinfo
+            moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
         return moment
     raise ScheduleError(f"未知调度类型：{kind}")
 
@@ -166,9 +167,21 @@ def _dispatch(db: Session, schedule: Schedule, now: datetime, *, storage=None, s
 
 
 def _schedule_split(batch, storage, session_factory) -> None:
-    """调度路径的拆分在触发线程内同步执行（拆分失败会记录到批次）。"""
+    """调度触发的拆分提交到有界线程池，避免慢拆分阻塞扫描线程。"""
+    global _scheduler
     from .splitting import split_batch_task
 
+    scheduler = _scheduler
+    if scheduler is not None and scheduler._split_pool is not None:
+        try:
+            scheduler._split_pool.submit(split_batch_task, batch.id, storage, session_factory)
+        except RuntimeError:
+            # 解释器退出中线程池已关闭：回退到当前线程同步拆分
+            try:
+                split_batch_task(batch.id, storage, session_factory)
+            except Exception:  # noqa: BLE001 - split_batch_task 内部已兜底
+                logger.exception("调度触发批次 %s 拆分失败", batch.id)
+        return
     try:
         split_batch_task(batch.id, storage, session_factory)
     except Exception:  # noqa: BLE001 - split_batch_task 内部已兜底
@@ -210,7 +223,10 @@ class _Scheduler(threading.Thread):
         self._stop = threading.Event()
         self._last_alert_scan = 0.0
         self._last_file_scan = 0.0
-        self.owner = f"{socket.gethostname()}:{os.getpid()}"
+        # 随机后缀区分同机多进程实例，避免租约归属混淆
+        self.owner = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:6]}"
+        # 有界线程池：调度触发的拆分不阻塞扫描，也不无限开线程
+        self._split_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="schedule-split")
 
     def run(self) -> None:
         logger.info("调度线程已启动")
@@ -266,10 +282,25 @@ def start_scheduler(session_factory: sessionmaker, storage=None) -> _Scheduler:
 
 
 def stop_scheduler() -> None:
+    """停止调度线程并释放调度租约，让下一个实例能立即接管。"""
     global _scheduler
-    if _scheduler is not None:
-        _scheduler.stop()
-        _scheduler = None
+    scheduler = _scheduler
+    if scheduler is None:
+        return
+    scheduler.stop()
+    _scheduler = None
+    try:
+        from .lease import release_lease
+
+        db = scheduler.session_factory()
+        try:
+            release_lease(db, "scheduler", scheduler.owner)
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001 - 释放失败留给 TTL 过期
+        logger.warning("释放调度租约失败，等待 TTL 过期", exc_info=True)
+    finally:
+        scheduler._split_pool.shutdown(wait=False)
 
 
 def describe_schedule(schedule: Schedule, target_name: str | None = None) -> dict[str, Any]:

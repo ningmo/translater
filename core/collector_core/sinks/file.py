@@ -8,16 +8,25 @@ from pathlib import Path
 from typing import Any
 
 from ..schema import TableSchema
-from .base import Sink
+from .base import Sink, SinkError
 
 
 class FileSink(Sink):
     def __init__(self, directory: str, table_name: str, *, system_values: dict[str, Any] | None = None):
-        self.directory = Path(directory)
+        name = (table_name or "").strip()
+        if not name or "/" in name or "\\" in name or ".." in name or name in (".", ".."):
+            raise SinkError(f"表名不合法：{table_name!r}")
+        self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.table_name = table_name
-        self.path = self.directory / f"{table_name}.jsonl"
-        self.schema_path = self.directory / f"{table_name}.schema.json"
+        self.table_name = name
+        self.path = (self.directory / f"{name}.jsonl").resolve()
+        self.schema_path = (self.directory / f"{name}.schema.json").resolve()
+        # 路径必须留在目录内，防路径遍历
+        try:
+            self.path.relative_to(self.directory)
+            self.schema_path.relative_to(self.directory)
+        except ValueError as exc:
+            raise SinkError("表名越出文件目录范围") from exc
         self.system_values = dict(system_values or {})
         self._handle = None
 

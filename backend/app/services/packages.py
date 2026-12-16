@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import stat
 import tempfile
 import zipfile
 from pathlib import Path
@@ -59,7 +60,10 @@ def sha256_of(path: Path) -> str:
 
 
 def safe_extract(zf: zipfile.ZipFile, dest: Path) -> int:
-    """防止 zip-slip 与压缩炸弹，返回文件数。"""
+    """防止 zip-slip、符号链接与压缩炸弹，返回文件数。
+
+    逐条目流式解压并统计实际字节数（防 header 伪造），拒绝链接条目。
+    """
     dest = dest.resolve()
     infos = [info for info in zf.infolist() if not info.is_dir()]
     if len(infos) > MAX_FILES:
@@ -67,16 +71,30 @@ def safe_extract(zf: zipfile.ZipFile, dest: Path) -> int:
 
     total_size = 0
     for info in infos:
-        total_size += info.file_size
-        if total_size > MAX_TOTAL_UNCOMPRESSED:
-            raise PackageImportError("压缩包解压后体积过大")
         target = (dest / info.filename).resolve()
         try:
             target.relative_to(dest)
         except ValueError as exc:
             raise PackageImportError(f"压缩包包含非法路径：{info.filename}") from exc
+        # 拒绝符号链接条目（外部属性 S_IFLNK = 0o120000）以及已存在的链接目标
+        mode = stat.S_IFMT(info.external_attr >> 16)
+        if mode == stat.S_IFLNK:
+            raise PackageImportError(f"压缩包不支持符号链接条目：{info.filename}")
 
-    zf.extractall(dest)
+    for info in infos:
+        target = (dest / info.filename).resolve()
+        try:
+            target.relative_to(dest)
+        except ValueError as exc:
+            raise PackageImportError(f"压缩包包含非法路径：{info.filename}") from exc
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # 逐块流式写入，统计实际字节数
+        with zf.open(info) as source, open(target, "wb") as output:
+            while chunk := source.read(262144):
+                output.write(chunk)
+                total_size += len(chunk)
+                if total_size > MAX_TOTAL_UNCOMPRESSED:
+                    raise PackageImportError("压缩包解压后体积过大")
     return len(infos)
 
 

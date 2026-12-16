@@ -123,7 +123,10 @@ def _split_enum(condition: dict[str, Any], dim: SplitDim) -> list[dict[str, Any]
 
 
 def _slice_number(condition: dict[str, Any], dim: SplitDim) -> list[dict[str, Any]] | None:
-    """静态模式：按 step 切片，避免对连续区间无限二分。"""
+    """静态模式：按 step 切片，避免对连续区间无限二分。
+
+    切片步数超过 50 时，尾部剩余区间并入最后一片并保持连续覆盖，不丢区间。
+    """
     if dim.step is None:
         return None
     low, high, shape = _range_value(condition.get(dim.name), dim)
@@ -139,7 +142,19 @@ def _slice_number(condition: dict[str, Any], dim: SplitDim) -> list[dict[str, An
 
     children = []
     start = low_num
-    while start < high_num and len(children) < 50:
+    # 预估步数，决定是否启用尾部合并
+    span = high_num - low_num
+    while start < high_num:
+        remaining = high_num - start
+        if len(children) >= 49 and remaining > step:
+            # 最后一片吞下全部剩余区间，保证覆盖完整
+            children.append(
+                {
+                    **condition,
+                    dim.name: _make_range(shape, _tidy(start), _tidy(high_num)),
+                }
+            )
+            return children
         end = min(start + step, high_num)
         children.append(
             {
@@ -286,6 +301,8 @@ def plan_split(
 
     def dfs(condition: dict[str, Any], level: int) -> None:
         if len(plans) >= max_shards:
+            # 预算耗尽：不再新增分片（数量保持 <= max_shards），
+            # 未展开的分支由运行时触达上限时动态再拆分兜底
             state["truncated"] = True
             return
 
